@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-model.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -94,6 +95,13 @@ struct llama_context {
 
     float * get_embeddings_layer_inp(uint32_t lid);
 
+    // multi-layer hidden-state tap (EAGLE3 / dspark target-feature reuse).
+    // get_embeddings_capture_ith returns the concatenated [n_capture * n_embd] row
+    // for output position i, captured layers laid out in capture order.
+    float *  get_embeddings_capture();
+    float *  get_embeddings_capture_ith(int32_t i);
+    uint32_t get_n_capture() const;
+
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
 
@@ -120,6 +128,17 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+
+    // register the ordered set of intermediate layers to capture. pass an empty
+    // list to disable. the concatenation order follows the order of layer_ids.
+    void set_capture_layers(const std::vector<int32_t> & layer_ids);
+
+    // dspark drafter: stage the target-tap context window consumed by the next
+    // decode() call. feat is [n_ctx_rows * n_embd_cap] row-major (row i is
+    // position pos[i]'s raw concatenated multi-layer tap feature, pre dspark.fc).
+    // pass n_ctx_rows <= 0 (or feat == nullptr) to clear the staged context.
+    void set_dspark_ctx(const float * feat, int64_t n_ctx_rows, int64_t n_embd_cap, const int32_t * pos);
+
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_nextn_layer_offset(int32_t offset);
     void set_mtp_prefill_kv_only(bool value) { cparams.mtp_prefill_kv_only = value; }
@@ -306,8 +325,14 @@ private:
 
     llm_graph_cb graph_get_cb() const;
 
+    // create a new backend scheduler for a graph of the specified size and register the callbacks below
+    void sched_new(size_t max_nodes, bool parallel);
+
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+
+    // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
+    static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
@@ -334,6 +359,10 @@ private:
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
     llama_memory_ptr memory;
+    // dspark drafter: staged target-tap context window for the next decode call.
+    // see llama_dspark_ctx in llama-graph.h for why this needs its own side channel
+    // instead of riding batch.token/embd.
+    llama_dspark_ctx dspark_ctx;
     llama_moe_cache_ptr moe_cache;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
@@ -466,6 +495,11 @@ private:
 
     copy_experts_info copy_experts;
 
+    // graph reallocations during inference where the backend assignments did not change, split by whether the
+    // graph size is the same as the previously scheduled one (unexpected) or different
+    int32_t n_reallocs_same = 0;
+    int32_t n_reallocs_diff = 0;
+
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
@@ -493,6 +527,43 @@ private:
     std::vector<llama_seq_id> graph_seq_ids;
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // the Hadamard transforms this context's graphs consult: the model's own, plus the target's when the model
+    // borrows its token embeddings or output head through ctx_other (those tensors keep the target's folding)
+    llama_hadamard hdmd;
+
+    // ARC-LAB: chained MTP drafts. mtp_chain_embd: device copy of the token_embd rows the draft head can produce (row k
+    // = token mtp_chain_vocab[k]), built on first use unless LLAMA_MTP_CHAIN_GPU_EMBD=0. mtp_chain_out: the last chain
+    // decode's per-step argmax rows, read back asynchronously.
+    ggml_tensor *           mtp_chain_embd = nullptr;
+    ggml_context_ptr        mtp_chain_ctx;
+    ggml_backend_buffer_ptr mtp_chain_buf;
+    bool                    mtp_chain_embd_tried = false;
+    std::vector<int32_t>    mtp_chain_vocab;   // draft-head index -> token id (empty: no draft head, indices are tokens)
+    std::vector<int32_t>    mtp_chain_out;
+    std::vector<int32_t>    mtp_chain_tok;     // mtp_chain_out mapped to token ids
+
+    // ARC-LAB: chain graphs are kept per batch shape, each with its own scheduler, so a draft whose shape (rows, steps)
+    // and per-step KV lengths match an earlier one reuses its built and allocated graph: no build, split or allocation
+    // per draft, and the regular decodes keep their own reusable graph in gf_res_prev
+    struct mtp_chain_entry {
+        ggml_backend_sched_ptr sched;
+        std::array<llm_graph_result_ptr, 2> res;
+        llm_graph_result * active = nullptr;
+    };
+    std::map<uint32_t, mtp_chain_entry> mtp_chain_cache;
+    mtp_chain_entry * mtp_chain_entry_for(uint32_t n_tokens);
+    uint32_t                mtp_chain_n_out = 0;
+
+    // ARC-LAB: LLAMA_MTP_DRAFT_TIMING=1: per chain decode, whether its cached graph was reused (else why not) and the
+    // host time of process_ubatch's parts; printed to stderr every 64 chain decodes
+    struct mtp_chain_reuse_stats {
+        int                        n = 0, reused = 0;
+        double                     build_ms = 0, set_ms = 0, compute_ms = 0;
+        std::map<std::string, int> miss;
+        void report();
+    };
+    mtp_chain_reuse_stats mtp_chain_rs;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -503,9 +574,13 @@ private:
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
     bool has_evaluated_once = false;
+    bool sync_pending       = true;  // ARC-LAB: work queued since the last synchronize (LLAMA_SYNC_TRIM)
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
+
+    // true after the prism.hadamard coverage check passes on a reserved graph
+    bool hadamard_verified = false;
 
     // perf
     mutable int64_t t_start_us  = 0;
