@@ -1,0 +1,19 @@
+services:
+  mx-llamacpp-bonsai:
+    build: .
+    image: mx-llamacpp-bonsai:latest
+    container_name: mx-llamacpp-bonsai
+    restart: unless-stopped
+    devices: [/dev/kfd, /dev/dri]
+    group_add: [video, "18"]
+    shm_size: 16gb
+    volumes:
+      - /mnt/light/LLMBin:/app/models
+      - ./ssh/authorized_keys.d:/run/secrets/authorized_keys.d:ro
+      - ./ssh/host-keys:/etc/ssh/host-keys
+    environment:
+      - HSA_FORCE_FINE_GRAIN_PCIE=1
+    networks: [ai_net]
+networks:
+  ai_net:
+    external: true
