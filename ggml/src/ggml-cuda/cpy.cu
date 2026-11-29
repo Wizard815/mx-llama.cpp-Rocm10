@@ -397,6 +397,167 @@ static void ggml_cpy_f32_iq4_nl_cuda(
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
 
+static __global__ void cpy_strided_rows_vec4_blk(
+        const uint4 * __restrict__ src, uint4 * __restrict__ dst,
+        const int64_t w4, const int64_t sp4, const int64_t dp4) {
+    ggml_cuda_pdl_lc();
+    const int64_t row = blockIdx.x;
+    const uint4 * s   = src + row * sp4;
+    uint4 *       d   = dst + row * dp4;
+    ggml_cuda_pdl_sync();
+    for (int64_t c = threadIdx.x; c < w4; c += blockDim.x) {
+        d[c] = s[c];
+    }
+}
+
+static __global__ void cpy_strided_rows_vec4_flat(
+        const uint4 * __restrict__ src, uint4 * __restrict__ dst,
+        const int64_t total, const uint3 fd_w4, const int64_t sp4, const int64_t dp4) {
+    ggml_cuda_pdl_lc();
+    const int64_t idx = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const uint2 dm = fast_div_modulo((uint32_t) idx, fd_w4);
+    ggml_cuda_pdl_sync();
+    dst[(int64_t) dm.x * dp4 + dm.y] = src[(int64_t) dm.x * sp4 + dm.y];
+}
+
+static __global__ void cpy_strided_rows_u32_row(
+        const uint32_t * __restrict__ src, uint32_t * __restrict__ dst,
+        const int64_t height, const int w32, const int64_t sp32, const int64_t dp32) {
+    ggml_cuda_pdl_lc();
+    const int64_t row = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (row >= height) {
+        return;
+    }
+    const uint32_t * s = src + row * sp32;
+    uint32_t *       d = dst + row * dp32;
+    ggml_cuda_pdl_sync();
+    for (int c = 0; c < w32; ++c) {
+        d[c] = s[c];
+    }
+}
+
+static __global__ void cpy_strided_rows_u32_flat(
+        const uint32_t * __restrict__ src, uint32_t * __restrict__ dst,
+        const int64_t total, const uint3 fd_w32, const int64_t sp32, const int64_t dp32) {
+    ggml_cuda_pdl_lc();
+    const int64_t idx = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const uint2 dm = fast_div_modulo((uint32_t) idx, fd_w32);
+    ggml_cuda_pdl_sync();
+    dst[(int64_t) dm.x * dp32 + dm.y] = src[(int64_t) dm.x * sp32 + dm.y];
+}
+
+static bool ggml_cuda_collapse_strided_2d(const ggml_tensor * t, size_t & width, size_t & height, size_t & pitch) {
+    size_t w = ggml_element_size(t);
+    int    d = 0;
+    for (; d < GGML_MAX_DIMS; ++d) {
+        if (t->nb[d] != w) {
+            break;
+        }
+        w *= (size_t) t->ne[d];
+    }
+    if (d == 0 || d == GGML_MAX_DIMS) {
+        return false;
+    }
+    size_t p = t->nb[d];
+    size_t h = (size_t) t->ne[d];
+    if (p < w) {
+        return false;
+    }
+    for (int k = d + 1; k < GGML_MAX_DIMS; ++k) {
+        if (t->ne[k] == 1) {
+            continue;
+        }
+        if (t->nb[k] != h * p) {
+            return false;
+        }
+        h *= (size_t) t->ne[k];
+    }
+    width  = w;
+    height = h;
+    pitch  = p;
+    return h > 0 && w > 0;
+}
+
+// Avoids 64-bit index divisions in generic cpy on strided 2D tensors like attention gate CONT.
+static bool ggml_cuda_try_cpy_strided_vec(const ggml_tensor * src0, ggml_tensor * src1, cudaStream_t stream) {
+    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_CPY_VEC"); return !e || atoi(e) != 0; }();
+    if (!enabled || src0->type != src1->type || ggml_blck_size(src0->type) != 1 || ggml_nelements(src0) == 0) {
+        return false;
+    }
+    size_t w = 0, h = 0, sp = 0, dp = 0;
+    if (ggml_is_contiguous(src1) && ggml_cuda_collapse_strided_2d(src0, w, h, sp)) {
+        dp = w;
+    } else if (ggml_is_contiguous(src0) && ggml_cuda_collapse_strided_2d(src1, w, h, dp)) {
+        sp = w;
+    } else if (ggml_are_same_shape(src0, src1)) {
+        size_t w1 = 0, h1 = 0;
+        if (!ggml_cuda_collapse_strided_2d(src0, w, h, sp) || !ggml_cuda_collapse_strided_2d(src1, w1, h1, dp) ||
+                w != w1 || h != h1) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    const uintptr_t s_addr = (uintptr_t) src0->data;
+    const uintptr_t d_addr = (uintptr_t) src1->data;
+    if ((w & 15) == 0 && (sp & 15) == 0 && (dp & 15) == 0 && (s_addr & 15) == 0 && (d_addr & 15) == 0) {
+        const int64_t w4  = (int64_t) (w / 16);
+        const int64_t sp4 = (int64_t) (sp / 16);
+        const int64_t dp4 = (int64_t) (dp / 16);
+        if (w4 >= 32 && h <= (size_t) INT_MAX) {
+            const int block_x = w4 <= 64 ? 64 : (w4 <= 128 ? 128 : 256);
+            const ggml_cuda_kernel_launch_params lp((dim3) h, block_x, 0, stream);
+            ggml_cuda_kernel_launch(cpy_strided_rows_vec4_blk, lp,
+                (const uint4 *) src0->data, (uint4 *) src1->data, w4, sp4, dp4);
+            return true;
+        }
+        const int64_t total = (int64_t) h * w4;
+        // fastdiv computes (hi + n) in 32 bits, which can overflow above INT32_MAX.
+        if (total <= (int64_t) INT32_MAX && w4 <= (int64_t) INT32_MAX) {
+            const int64_t nblk = (total + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
+            if (nblk <= INT_MAX) {
+                const ggml_cuda_kernel_launch_params lp((dim3) nblk, CUDA_CPY_BLOCK_SIZE, 0, stream);
+                ggml_cuda_kernel_launch(cpy_strided_rows_vec4_flat, lp,
+                    (const uint4 *) src0->data, (uint4 *) src1->data, total, init_fastdiv_values(w4), sp4, dp4);
+                return true;
+            }
+        }
+    }
+
+    if ((w & 3) == 0 && (sp & 3) == 0 && (dp & 3) == 0 && (s_addr & 3) == 0 && (d_addr & 3) == 0) {
+        const int64_t w32  = (int64_t) (w / 4);
+        const int64_t sp32 = (int64_t) (sp / 4);
+        const int64_t dp32 = (int64_t) (dp / 4);
+        if (w32 <= 8) {
+            const int64_t nblk = ((int64_t) h + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
+            if (nblk <= INT_MAX) {
+                const ggml_cuda_kernel_launch_params lp((dim3) nblk, CUDA_CPY_BLOCK_SIZE, 0, stream);
+                ggml_cuda_kernel_launch(cpy_strided_rows_u32_row, lp,
+                    (const uint32_t *) src0->data, (uint32_t *) src1->data, (int64_t) h, (int) w32, sp32, dp32);
+                return true;
+            }
+        }
+        const int64_t total = (int64_t) h * w32;
+        if (total <= (int64_t) INT32_MAX && w32 <= (int64_t) INT32_MAX) {
+            const int64_t nblk = (total + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE;
+            if (nblk <= INT_MAX) {
+                const ggml_cuda_kernel_launch_params lp((dim3) nblk, CUDA_CPY_BLOCK_SIZE, 0, stream);
+                ggml_cuda_kernel_launch(cpy_strided_rows_u32_flat, lp,
+                    (const uint32_t *) src0->data, (uint32_t *) src1->data, total, init_fastdiv_values(w32), sp32, dp32);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // check if a same-type copy reduces to a 2D strided copy (height rows of width
 // contiguous bytes), so it can use cudaMemcpy2DAsync instead of the scalar kernel
 static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tensor * src1,
@@ -488,6 +649,8 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
         CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
                                      mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
+    } else if (ggml_cuda_try_cpy_strided_vec(src0, src1, main_stream)) {
+        return;
     } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F8_E4M3) {
         ggml_cpy_scalar_cuda<uint8_t, uint8_t>
             (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);

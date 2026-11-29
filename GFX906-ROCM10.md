@@ -130,6 +130,7 @@ no rebuild. Defaults are what a plain launch gets.
 | `GGML_CUDA_UPLOAD_RING=1` | off | small `set_tensor` uploads (up to 1 MiB, the graph inputs of every token) go through an 8 MiB pinned ring on a per-device upload stream, with no host sync per upload; every later reader of that device's memory waits on the upload event. Not with `GGML_CUDA_NO_PINNED=1` |
 | `GGML_CUDA_GDN_PROLOGUE=1` | off on wave64 | upstream's fused GDN prologue (q/k/g/beta read raw, #33868, #34076). On gfx906 it would bypass the fork's colthread and chunked GDN kernels, so it is opt-in until an MI50 A/B |
 | `GGML_MMVQ_GCN_MAX_Q4_0=4` | 8 | Q4_0 (and `_Q4_1`) mat-vec to MMQ crossover. Upstream #33448 switches Vega20 to MMQ above 4 columns for Q4_0/Q4_1 and above 5 for the K-quants; the fork keeps its own per-type GCN table (row-group mat-vec is faster at 2..8 columns), so try upstream's values with these variables |
+| `GGML_CUDA_CPY_VEC=0` | on | same-type strided 2D CPY/CONT (e.g. the attention gate CONT) as uint4/u32 row copies without 64-bit index divisions (rayakame v0.8.0, 805a5ca0) |
 | `GGML_HIP_GRAPH_REINSTANTIATE=1` | off | re-instantiate HIP graphs instead of `hipGraphExecUpdate`, which leaks ~1 MiB per request on ROCm (issue 10713) |
 
 Build-time A/B options (not on by default until measured on MI50; Docker: `GFX906_HIP_FLAGS` / `GFX906_HIP_MAX_ILP` in `.env`):
