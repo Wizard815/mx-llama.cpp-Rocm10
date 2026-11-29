@@ -132,6 +132,7 @@ no rebuild. Defaults are what a plain launch gets.
 | `GGML_MMVQ_GCN_MAX_Q4_0=4` | 8 | Q4_0 (and `_Q4_1`) mat-vec to MMQ crossover. Upstream #33448 switches Vega20 to MMQ above 4 columns for Q4_0/Q4_1 and above 5 for the K-quants; the fork keeps its own per-type GCN table (row-group mat-vec is faster at 2..8 columns), so try upstream's values with these variables |
 | `GGML_CUDA_CPY_VEC=0` | on | same-type strided 2D CPY/CONT (e.g. the attention gate CONT) as uint4/u32 row copies without 64-bit index divisions (rayakame v0.8.0, 805a5ca0) |
 | `GGML_FA_NO_SPLIT=0` | on | FA: no KV split (parallel_blocks = 1) when the query tiles fill 2 waves (4 above 4096 KV rows), mask scan from 256 queries, longest causal tiles first in the tile kernel; GCN only (rayakame v0.8.0, 828de827) |
+| `GGML_CUDA_RMS_NORM_MB=0` | on | RMS norm (and norm x weight) of 1..8 F32 rows with 4096+ columns spread over up to 32 wave64 blocks that meet at a per-stream L2 slot; skipped while concurrent streams run (rayakame v0.8.0, d3487591; the fork port leaves out the q8_1 and residual variants) |
 | `GGML_HIP_GRAPH_REINSTANTIATE=1` | off | re-instantiate HIP graphs instead of `hipGraphExecUpdate`, which leaks ~1 MiB per request on ROCm (issue 10713) |
 
 Build-time A/B options (not on by default until measured on MI50; Docker: `GFX906_HIP_FLAGS` / `GFX906_HIP_MAX_ILP` in `.env`):

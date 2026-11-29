@@ -1546,6 +1546,9 @@ struct ggml_backend_cuda_context {
     // comment at ggml_backend_cuda_set_tensor_2d_async for the why.
     void * hip_set2d_scratch_ptr = nullptr;
     size_t hip_set2d_scratch_cap = 0;
+    static constexpr int    RMS_NORM_MB_MAX_ROWS   = 8;
+    static constexpr size_t RMS_NORM_MB_SLOT_BYTES = 144;
+    void * rms_norm_mb_slots[GGML_CUDA_MAX_DEVICES] = {};
 #endif
 
     int curr_stream_no = 0;
@@ -1614,11 +1617,29 @@ struct ggml_backend_cuda_context {
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+#if defined(GGML_USE_HIP)
+            // Allocate all per-stream slots once before any graph capture starts on stream 0.
+            if (stream == 0 && rms_norm_mb_slots[device] == nullptr && GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[device].cc)) {
+                const size_t bytes = GGML_CUDA_MAX_STREAMS * RMS_NORM_MB_MAX_ROWS * RMS_NORM_MB_SLOT_BYTES;
+                CUDA_CHECK(cudaMalloc(&rms_norm_mb_slots[device], bytes));
+                CUDA_CHECK(cudaMemsetAsync(rms_norm_mb_slots[device], 0, bytes, streams[device][0]));
+            }
+#endif
         }
         return streams[device][stream];
     }
 
     cudaStream_t stream() { return stream(device, curr_stream_no); }
+
+#if defined(GGML_USE_HIP)
+    void * rms_norm_mb_scratch() {
+        stream(device, 0);
+        if (rms_norm_mb_slots[device] == nullptr) {
+            return nullptr;
+        }
+        return (char *) rms_norm_mb_slots[device] + (size_t) curr_stream_no * RMS_NORM_MB_MAX_ROWS * RMS_NORM_MB_SLOT_BYTES;
+    }
+#endif
 
     ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
 

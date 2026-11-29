@@ -1,6 +1,175 @@
 #include "norm.cuh"
 #include "convert.cuh"
+#include "graph.cuh"
 #include <cstdint>
+#include <cstdlib>
+#include <type_traits>
+
+#if defined(GGML_USE_HIP)
+// rayakame v0.8.0 (d3487591): one block per row underfills the CUs at 1..8 wide rows, so a row is spread over
+// up to 32 wave64 blocks that meet at a per-stream L2 slot. GGML_CUDA_RMS_NORM_MB=0 turns it off.
+struct rms_norm_mb_slot {
+    float    partials[32];
+    float    scale;
+    uint32_t arrive;
+    uint32_t done;
+    uint32_t leave;
+};
+
+static_assert(sizeof(rms_norm_mb_slot) == ggml_backend_cuda_context::RMS_NORM_MB_SLOT_BYTES,
+    "rms_norm_mb_slot size must match ggml_backend_cuda_context::RMS_NORM_MB_SLOT_BYTES");
+
+static constexpr int RMS_MB_MAX_ROWS   = ggml_backend_cuda_context::RMS_NORM_MB_MAX_ROWS;
+static constexpr int RMS_MB_MAX_BLOCKS = 32;
+
+static bool rms_norm_mb_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_RMS_NORM_MB");
+        return !s || atoi(s) != 0;
+    }();
+    return enabled;
+}
+
+template <int vpt, bool do_multiply>
+static __global__ void rms_norm_f32_mb(
+        const float * __restrict__ x, const float * __restrict__ mul, float * __restrict__ dst,
+        rms_norm_mb_slot * __restrict__ slots, const int ncols, const int64_t stride_row, const float eps) {
+#if defined(GCN)
+    static_assert(ggml_cuda_get_physical_warp_size() == 64, "rms_norm_f32_mb assumes wave64");
+    constexpr int block_size = 64;
+    const int b    = blockIdx.x;
+    const int nb   = gridDim.x;
+    const int row  = blockIdx.y;
+    const int lane = threadIdx.x;
+
+    const float4 * x4   = (const float4 *) (x + row * stride_row);
+    const float4 * mul4 = do_multiply ? (const float4 *) mul : nullptr;
+    float4 * dst4       = (float4 *) (dst + (int64_t) row * ncols);
+
+    const int i0 = b * (vpt * block_size) + lane;
+    float4 xs[vpt];
+    float4 ms[vpt];
+    float  tmp = 0.0f;
+#pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+        const int i = i0 + k * block_size;
+        xs[k] = x4[i];
+        if constexpr (do_multiply) {
+            ms[k] = mul4[i];
+        }
+        tmp += xs[k].x * xs[k].x + xs[k].y * xs[k].y + xs[k].z * xs[k].z + xs[k].w * xs[k].w;
+    }
+
+    tmp = warp_reduce_sum<64>(tmp);
+
+    rms_norm_mb_slot * sl = slots + row;
+    uint32_t arr = 0u;
+    if (lane == 0) {
+        __hip_atomic_store(&sl->partials[b], tmp, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        arr = __hip_atomic_fetch_add(&sl->arrive, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+    }
+    arr = __shfl(arr, 0, 64);
+
+    float scale;
+    if (arr == (uint32_t) nb) {
+        const float p = lane < nb ? __hip_atomic_load(&sl->partials[lane], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) : 0.0f;
+        const float total = warp_reduce_sum<64>(p);
+        scale = rsqrtf(total / ncols + eps);
+        if (lane == 0) {
+            __hip_atomic_store(&sl->scale, scale, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&sl->done, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    } else {
+        float sc = 0.0f;
+        if (lane == 0) {
+            while (__hip_atomic_load(&sl->done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == 0u) {
+            }
+            sc = __hip_atomic_load(&sl->scale, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        scale = __shfl(sc, 0, 64);
+    }
+
+    // reset the slot once every block has read the scale; each stream owns its slots
+    if (lane == 0) {
+        const uint32_t lv = __hip_atomic_fetch_add(&sl->leave, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if (lv == (uint32_t) nb) {
+            __hip_atomic_store(&sl->arrive, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&sl->done,   0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&sl->leave,  0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+
+#pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+        const int i = i0 + k * block_size;
+        float4 r = make_float4(scale * xs[k].x, scale * xs[k].y, scale * xs[k].z, scale * xs[k].w);
+        if constexpr (do_multiply) {
+            r.x *= ms[k].x;
+            r.y *= ms[k].y;
+            r.z *= ms[k].z;
+            r.w *= ms[k].w;
+        }
+        dst4[i] = r;
+    }
+#else
+    GGML_UNUSED_VARS(x, mul, dst, slots, ncols, stride_row, eps);
+    NO_DEVICE_CODE;
+#endif // defined(GCN)
+}
+
+// returns true if the multi-block kernel was launched
+template <bool do_multiply>
+static bool rms_norm_f32_mb_launch(const float * x, const float * mul, float * dst, void * mb_slots,
+        const int ncols, const int nrows, const int64_t stride_row, const float eps, cudaStream_t stream) {
+    if (mb_slots == nullptr || !rms_norm_mb_enabled() || nrows < 1 || nrows > RMS_MB_MAX_ROWS ||
+            ncols < 4096 || ncols % 256 != 0 || stride_row % 4 != 0) {
+        return false;
+    }
+    const auto & di = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    if (!GGML_CUDA_CC_IS_GCN(di.cc)) {
+        return false;
+    }
+    const int max_grid = di.nsm < 48 ? di.nsm : 48;
+    int vpt = 0;
+    int nb  = 0;
+    for (int cand : {1, 2, 4}) {
+        if (ncols % (256 * cand) == 0) {
+            const int cnb = ncols / (256 * cand);
+            if (cnb >= 2 && cnb <= RMS_MB_MAX_BLOCKS && cnb * nrows <= max_grid) {
+                vpt = cand;
+                nb  = cnb;
+                break;
+            }
+        }
+    }
+    if (vpt == 0) {
+        return false;
+    }
+    rms_norm_mb_slot * slots = (rms_norm_mb_slot *) mb_slots;
+    const dim3 mb_grid(nb, nrows, 1);
+    const dim3 mb_block(64, 1, 1);
+    if (vpt == 1) {
+        rms_norm_f32_mb<1, do_multiply><<<mb_grid, mb_block, 0, stream>>>(x, mul, dst, slots, ncols, stride_row, eps);
+    } else if (vpt == 2) {
+        rms_norm_f32_mb<2, do_multiply><<<mb_grid, mb_block, 0, stream>>>(x, mul, dst, slots, ncols, stride_row, eps);
+    } else {
+        rms_norm_f32_mb<4, do_multiply><<<mb_grid, mb_block, 0, stream>>>(x, mul, dst, slots, ncols, stride_row, eps);
+    }
+    return true;
+}
+#endif // defined(GGML_USE_HIP)
+
+// the multi-block spin barrier can deadlock while concurrent streams occupy the CUs
+static void * rms_norm_mb_scratch_for(ggml_backend_cuda_context & ctx) {
+#if defined(GGML_USE_HIP)
+    if (ctx.stream_context().concurrent_events.empty()) {
+        return ctx.rms_norm_mb_scratch();
+    }
+#else
+    GGML_UNUSED(ctx);
+#endif
+    return nullptr;
+}
 
 template <int block_size, bool clamped = false, bool do_multiply = false, bool do_add = false>
 static __global__ void norm_f32(const float * x,
@@ -642,7 +811,7 @@ static void rms_norm_f32_dispatch(
         const uint3    add_ncols_packed, const uint3 add_nrows_packed, const uint3 add_nchannels_packed, const uint3 add_nsamples_packed,
         cudaStream_t   stream, const float scale_out = 1.0f,
         const ggml_tensor * resid0_t = nullptr, const ggml_tensor * resid1_t = nullptr, const ggml_tensor * resid_sum_t = nullptr,
-        const ggml_tensor * x1_t = nullptr, T * dst1 = nullptr) {
+        const ggml_tensor * x1_t = nullptr, T * dst1 = nullptr, void * mb_slots = nullptr) {
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
 
@@ -677,6 +846,16 @@ static void rms_norm_f32_dispatch(
     }
 
     const int n4 = ncols / 4;
+#if defined(GGML_USE_HIP)
+    if constexpr (std::is_same_v<T, float> && !do_add && !do_scale && !clamped && n_resid == 0 && !do_pair) {
+        if (vec && nchannels == 1 && nsamples == 1 && (!do_multiply || mul_nrows_packed.z == 1) &&
+                rms_norm_f32_mb_launch<do_multiply>(x, mul, dst, mb_slots, ncols, (int) blocks_num.x, stride_row, eps, stream)) {
+            return;
+        }
+    }
+#else
+    GGML_UNUSED(mb_slots);
+#endif
     if (vec) {
         if (n4 <= 32) {
             RMS_NORM_LAUNCH(32,   1, true);
@@ -705,7 +884,7 @@ template <bool do_scale = false, typename T>
 static void rms_norm_f32_cuda(
         const ggml_tensor * x_t, T * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps, cudaStream_t stream,
-        const float scale_out = 1.0f) {
+        const float scale_out = 1.0f, void * mb_slots = nullptr) {
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
     // clamped grids need the channel/sample loops in the kernel, the common case must not pay for them
     const bool clamped_grid = nchannels > UINT16_MAX || nsamples > UINT16_MAX;
@@ -715,7 +894,7 @@ static void rms_norm_f32_cuda(
             blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
             nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0),
             nullptr, 0, 0, 0, make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0), make_uint3(0, 0, 0),
-            stream, scale_out);
+            stream, scale_out, nullptr, nullptr, nullptr, nullptr, (decltype(dst)) nullptr, mb_slots);
     };
     if (clamped_grid) {
         launch(std::true_type{});
@@ -751,12 +930,13 @@ static void rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
                                   const uint32_t add_nchannels,
                                   const uint32_t add_nsamples,
                                   const float    eps,
-                                  cudaStream_t   stream) {
+                                  cudaStream_t   stream,
+                                  void *         mb_slots = nullptr) {
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
     // clamped grids need the channel/sample loops in the kernel, the common case must not pay for them
     const bool clamped_grid = nchannels > UINT16_MAX || nsamples > UINT16_MAX;
     if (mul_t == nullptr) {
-        rms_norm_f32_cuda(x_t, dst, ncols, nrows, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream);
+        rms_norm_f32_cuda(x_t, dst, ncols, nrows, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream, 1.0f, mb_slots);
         return;
     }
     const uint3 mul_ncols_packed     = init_fastdiv_values(mul_ncols);
@@ -772,7 +952,8 @@ static void rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
                 blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
                 mul_t, mul_stride_row, mul_stride_channel, mul_stride_sample,
                 mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
-                nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed, stream);
+                nullptr, 0, 0, 0, zero_packed, zero_packed, zero_packed, zero_packed, stream,
+                1.0f, nullptr, nullptr, nullptr, nullptr, (decltype(dst)) nullptr, mb_slots);
         } else {
             const uint3 add_ncols_packed     = init_fastdiv_values(add_ncols);
             const uint3 add_nrows_packed     = init_fastdiv_values(add_nrows);
@@ -987,8 +1168,9 @@ void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t s02 = nb02 / ts0;
     const int64_t s03 = nb03 / ts0;
 
+    void * mb_slots = rms_norm_mb_scratch_for(ctx);
     rms_norm_launch_typed(dst, [&](auto * dst_d) {
-        rms_norm_f32_cuda(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
+        rms_norm_f32_cuda(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, 1.0f, mb_slots);
     });
 }
 
@@ -1064,6 +1246,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int mul_nchannels = mul_src->ne[2];
     const int mul_nsamples  = mul_src->ne[3];
 
+    void * mb_slots = rms_norm_mb_scratch_for(ctx);
     rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
         rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
                               ne00, ne01, ne02, ne03,
@@ -1072,7 +1255,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                               mul_ncols, mul_nrows, mul_nchannels, mul_nsamples,
                               /*add_s00*/ 0, 0, 0,
                               0, 0, 0, 0,
-                              eps, stream);
+                              eps, stream, mb_slots);
     });
 }
 
