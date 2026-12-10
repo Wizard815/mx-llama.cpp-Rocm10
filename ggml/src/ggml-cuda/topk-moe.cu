@@ -3,6 +3,7 @@
 #include "topk-moe.cuh"
 
 #include <cmath>
+#include <cstdlib>
 #include <initializer_list>
 
 // Kernel config struct - passed by value to CUDA kernel
@@ -408,10 +409,10 @@ static __device__ __forceinline__ T topk_moe_warp_minmax(T x) {
     TOPK_MOE_DPP_STEP(0x141)
     TOPK_MOE_DPP_STEP(0x140)
 #undef TOPK_MOE_DPP_STEP
-    return topk_moe_combine<is_max>(x, __shfl_xor_sync(0xFFFFFFFF, x, 16, WARP_SIZE));
+    return topk_moe_combine<is_max>(x, ggml_cuda_shfl_xor(x, 16, WARP_SIZE));
 #else
     for (int off = WARP_SIZE / 2; off > 0; off >>= 1) {
-        x = topk_moe_combine<is_max>(x, __shfl_xor_sync(0xFFFFFFFF, x, off, WARP_SIZE));
+        x = topk_moe_combine<is_max>(x, ggml_cuda_shfl_xor(x, off, WARP_SIZE));
     }
     return x;
 #endif // defined(__GFX9__)
@@ -559,7 +560,12 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
 
 #if defined(GGML_USE_HIP)
     if constexpr (!has_bias) {
-        if (cc == GGML_CUDA_CC_VEGA20 && n_expert == 512 && n_expert_used == 10 && n_rows <= TOPK_MOE_ROWS_PER_BLOCK &&
+        // GGML_CUDA_TOPK_MOE_WAVE=0 keeps the generic kernel for 512 experts, top-10
+        static const bool wave_enabled = [] {
+            const char * e = getenv("GGML_CUDA_TOPK_MOE_WAVE");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (wave_enabled && cc == GGML_CUDA_CC_VEGA20 && n_expert == 512 && n_expert_used == 10 && n_rows <= TOPK_MOE_ROWS_PER_BLOCK &&
             !config.delayed_softmax && config.n_groups == 0) {
             const ggml_cuda_kernel_launch_params wave_params =
                 ggml_cuda_kernel_launch_params(dim3(1, 1, 1), dim3(WARP_SIZE, n_rows, 1), 0, ctx.stream());
