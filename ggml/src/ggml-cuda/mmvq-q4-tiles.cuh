@@ -4,6 +4,8 @@
 
 // Repack Q4_0/Q4_1 weights into 64-row slabs so wave64 loads coalesce across rows.
 bool   ggml_cuda_q4_tiles_eligible(const ggml_tensor * tensor, int device);
+// The type, shape and name part of eligible: whether the tensor would be tiled once uploaded.
+bool   ggml_cuda_q4_tiles_claims(const ggml_tensor * tensor);
 void   ggml_cuda_q4_tiles_repack(const ggml_tensor * tensor, cudaStream_t stream);
 bool   ggml_cuda_q4_tiles_unrepack(const void * ptr, int device, cudaStream_t stream);
 bool   ggml_cuda_q4_tiles_get(const ggml_tensor * tensor, void * data, size_t offset, size_t size, cudaStream_t stream);

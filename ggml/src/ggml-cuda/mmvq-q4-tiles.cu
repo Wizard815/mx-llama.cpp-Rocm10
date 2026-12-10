@@ -1761,6 +1761,26 @@ bool ggml_cuda_q4_tiles_eligible(const ggml_tensor * tensor, const int device) {
 #endif // defined(GGML_USE_HIP)
 }
 
+bool ggml_cuda_q4_tiles_claims(const ggml_tensor * tensor) {
+#if defined(GGML_USE_HIP)
+    const int mode = q4_tiles_mode();
+    if (mode == 0 || (tensor->type != GGML_TYPE_Q4_1 && tensor->type != GGML_TYPE_Q4_0) ||
+            tensor->view_src != nullptr || !ggml_is_contiguous(tensor) ||
+            tensor->ne[0] % (4 * QK4_1) != 0 || tensor->ne[1] % Q4T_TILE_M != 0 || tensor->ne[1] < Q4T_TILE_M ||
+            tensor->ne[2] != 1 || tensor->ne[3] != 1) {
+        return false;
+    }
+    if (mode == 2) {
+        return strncmp(tensor->name, "cache_", 6) != 0;
+    }
+    const size_t nlen = strlen(tensor->name);
+    return nlen > 7 && strcmp(tensor->name + nlen - 7, ".weight") == 0;
+#else
+    GGML_UNUSED(tensor);
+    return false;
+#endif // defined(GGML_USE_HIP)
+}
+
 void ggml_cuda_q4_tiles_repack(const ggml_tensor * tensor, cudaStream_t stream) {
 #if defined(GGML_USE_HIP)
     const int    nb         = (int) (tensor->ne[0] / QK4_1);

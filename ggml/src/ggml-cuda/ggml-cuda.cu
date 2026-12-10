@@ -5802,6 +5802,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) {
                 return false;
             }
+            // buffer type selection (no data yet): leave the dense weights that the 64-row tiles take
+            // to the plain buffer type
+            if (op->src[0]->data == nullptr && ggml_cuda_tiles_claims(op->src[0])) {
+                return false;
+            }
             // Views of repacked weights are re-packed on the fly by the dispatch, so
             // accept a view whose base is supported too.
             if (!ggml_cuda_repack_mul_mat_should_fire(op->src[0])) {

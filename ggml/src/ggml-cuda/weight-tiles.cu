@@ -1,5 +1,8 @@
 #include "weight-tiles.cuh"
 #include "mmvq-q4-tiles.cuh"
+#include "mmvq-q8-tiles.cuh"
+#include "mmvq-kquant-tiles.cuh"
+#include "mmvq-iq-tiles.cuh"
 
 #include <atomic>
 
@@ -15,6 +18,7 @@ void ggml_cuda_planes_bump_epoch() {
 
 // One entry per repacked layout. The first eligible one in this list repacks a weight.
 struct tiles_family {
+    bool   (*claims)(const ggml_tensor * tensor);
     bool   (*eligible)(const ggml_tensor * tensor, int device);
     void   (*repack)(const ggml_tensor * tensor, cudaStream_t stream);
     bool   (*unrepack)(const void * ptr, int device, cudaStream_t stream);
@@ -31,12 +35,15 @@ struct tiles_family {
 };
 
 #define TILES_FAMILY(p) { \
-    ggml_cuda_##p##_tiles_eligible, ggml_cuda_##p##_tiles_repack, ggml_cuda_##p##_tiles_unrepack, ggml_cuda_##p##_tiles, \
+    ggml_cuda_##p##_tiles_claims, ggml_cuda_##p##_tiles_eligible, ggml_cuda_##p##_tiles_repack, ggml_cuda_##p##_tiles_unrepack, ggml_cuda_##p##_tiles, \
     ggml_cuda_##p##_tiles_forget, ggml_cuda_##p##_tiles_set, ggml_cuda_##p##_tiles_get, ggml_cuda_##p##_tiles_can_fuse_gate, \
     ggml_cuda_##p##_tiles_can_run, ggml_cuda_mul_mat_##p##_tiles, ggml_cuda_##p##_tiles_nbytes, ggml_cuda_##p##_tiles_unpack }
 
 static const tiles_family tiles_families[] = {
     TILES_FAMILY(q4),
+    TILES_FAMILY(q8),
+    TILES_FAMILY(kquant),
+    TILES_FAMILY(iq),
 };
 
 #undef TILES_FAMILY
@@ -53,6 +60,15 @@ static const tiles_family * tiles_family_of(const ggml_tensor * tensor) {
         }
     }
     return nullptr;
+}
+
+bool ggml_cuda_tiles_claims(const ggml_tensor * tensor) {
+    FOR_EACH_FAMILY(f) {
+        if (f.claims(tensor)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ggml_cuda_planes_eligible(const ggml_tensor * tensor, const int device) {

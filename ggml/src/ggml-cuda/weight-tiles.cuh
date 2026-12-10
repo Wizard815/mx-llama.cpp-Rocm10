@@ -13,8 +13,8 @@
 // canonical copy made by ggml_cuda_tiles_unpack). graph_compute restores a weight that GET_ROWS reads to the
 // canonical layout once, and supports_op keeps every other op off repacked weights.
 //
-// The repacked layouts are the 64-row tiles (weight-tiles-*.cu). This replaces neither the q8_repack buffer type
-// nor the canonical kernels: a weight placed in the q8_repack buffer type never reaches this code.
+// The repacked layouts are the 64-row tiles (mmvq-*-tiles.cu). A weight placed in the q8_repack buffer type never
+// reaches this code.
 
 uint64_t ggml_cuda_planes_epoch();
 void     ggml_cuda_planes_bump_epoch();
@@ -24,6 +24,10 @@ void     ggml_cuda_planes_bump_epoch();
 static inline size_t ggml_cuda_planes_copy_pad(const ggml_tensor * tensor) {
     return std::max(ggml_row_size(tensor->type, MATRIX_ROW_PADDING), (size_t) 3*tensor->nb[1]);
 }
+
+// Whether a weight of this type, shape and name would be tiled once uploaded to a GCN device. At buffer type
+// selection the q8_repack buffer type leaves such weights to the tiles (GGML_CUDA_*_TILES=0 gives them back).
+bool ggml_cuda_tiles_claims(const ggml_tensor * tensor);
 
 // Whether writing the last bytes of tensor would repack it.
 bool ggml_cuda_planes_eligible(const ggml_tensor * tensor, int device);
