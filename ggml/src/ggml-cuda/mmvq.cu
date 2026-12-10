@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "weight-tiles.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -2338,6 +2339,29 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+
+    {
+        const ggml_tensor * w[4] = { src0, fusion ? fusion->gate : nullptr, fusion ? fusion->shared_up : nullptr, fusion ? fusion->shared_gate : nullptr };
+        if (ggml_cuda_tiles(w[0]) || ggml_cuda_tiles(w[1]) || ggml_cuda_tiles(w[2]) || ggml_cuda_tiles(w[3])) {
+            if (!ids && ggml_cuda_tiles_mul_mat(ctx, src0, src1, dst, fusion)) {
+                return;
+            }
+            ggml_cuda_tiles_canonical canonical[4];
+            for (int k = 0; k < 4; ++k) {
+                w[k] = canonical[k].make(ctx, w[k]);
+            }
+            if (fusion) {
+                ggml_cuda_mm_fusion_args_host f = *fusion;
+                f.gate        = w[1];
+                f.shared_up   = w[2];
+                f.shared_gate = w[3];
+                ggml_cuda_mul_mat_vec_q(ctx, w[0], src1, ids, dst, &f);
+            } else {
+                ggml_cuda_mul_mat_vec_q(ctx, w[0], src1, ids, dst);
+            }
+            return;
+        }
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 

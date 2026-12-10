@@ -54,6 +54,7 @@ struct ggml_cuda_graph {
     bool disable_due_to_memory = false;
     bool warmup_complete = false;
     uint64_t uid = 0;
+    uint64_t planes_epoch = 0;
     int64_t last_used_time = 0;
     // kernel functions of the last capture of each chunk, to detect function changes that
     // hipGraphExecUpdate would apply without validating launch geometry

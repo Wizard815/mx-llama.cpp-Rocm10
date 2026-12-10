@@ -2,6 +2,7 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "weight-tiles.cuh"
 
 #include <cstdint>
 
@@ -186,6 +187,18 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+
+    if (ggml_cuda_tiles(src0) || (fusion && ggml_cuda_tiles(fusion->gate))) {
+        ggml_cuda_tiles_canonical canonical[2];
+        if (fusion) {
+            ggml_cuda_mm_fusion_args_host f = *fusion;
+            f.gate = canonical[1].make(ctx, fusion->gate);
+            ggml_cuda_mul_mat_q(ctx, canonical[0].make(ctx, src0), src1, ids, dst, &f);
+        } else {
+            ggml_cuda_mul_mat_q(ctx, canonical[0].make(ctx, src0), src1, ids, dst);
+        }
+        return;
+    }
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.

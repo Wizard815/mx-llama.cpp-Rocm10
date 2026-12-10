@@ -1,6 +1,7 @@
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "q8_repack/repack.cuh"
+#include "weight-tiles.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
@@ -3228,6 +3229,25 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
+            }
+
+            // gfx906 tiled weights: up, gate and the GLU in one tile kernel, also at 2..64 columns
+            if (ids == nullptr && src1->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32 &&
+                    ggml_prec_get_src(up, 1) == ggml_prec_get_src(gate, 1) &&
+                    !ggml_get_src_scale(up, 0) && !ggml_get_src_scale(gate, 0) &&
+                    ggml_cuda_tiles_can_fuse_gate(src0, gate->src[0], glu->ne[1]) &&
+                    (glu->ne[1] <= MMVQ_MAX_BATCH_SIZE || (src1->ne[2] == 1 && src1->ne[3] == 1 && ggml_is_contiguous(src1)))) {
+                ggml_cuda_mm_fusion_args_host fusion_data{};
+                fusion_data.gate      = gate->src[0];
+                fusion_data.glu_op    = ggml_get_glu_op(glu);
+                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
+                fusion_data.prec_src1 = ggml_prec_get_src(up, 1);
+
+                if (ggml_cuda_tiles_mul_mat(*cuda_ctx, src0, src1, glu, &fusion_data)) {
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
             }
 
             if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate)) {
