@@ -3168,8 +3168,23 @@ char * ggml_cuda_q8_1_cache_acquire(
         return nullptr;
     }
 
+    // Key the entry on the tensor under pure VIEW/RESHAPE nodes, so a reshaped consumer of the same
+    // activation (e.g. the qwen4exp hyper-connection streams) shares its quantized copy. The data
+    // pointer, shape and strides are still compared below. GGML_CUDA_Q8_CACHE_VIEW=0 keys on src1 itself.
+    // From kinchahoy/llama-of-vega.cpp 6739d3ec.
+    static const bool q8_cache_view = [] {
+        const char * env = getenv("GGML_CUDA_Q8_CACHE_VIEW");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const ggml_tensor * cache_key = src1;
+    if (q8_cache_view) {
+        while (cache_key->view_src != nullptr && (cache_key->op == GGML_OP_VIEW || cache_key->op == GGML_OP_RESHAPE)) {
+            cache_key = cache_key->view_src;
+        }
+    }
+
     for (const ggml_backend_cuda_context::q8_1_cache_entry & e : ctx.q8_1_cache) {
-        if (e.src1 == src1 && e.data == src1->data && e.variant == variant &&
+        if (e.src1 == cache_key && e.data == src1->data && e.variant == variant &&
             e.ne_padded == ne_padded && e.nbytes == nbytes &&
             e.stride[0] == s11 && e.stride[1] == s12 && e.stride[2] == s13 &&
             e.ne[0] == src1->ne[0] && e.ne[1] == src1->ne[1] &&
@@ -3212,7 +3227,7 @@ char * ggml_cuda_q8_1_cache_acquire(
         }
         return nullptr;
     }
-    e.src1      = src1;
+    e.src1      = cache_key;
     e.data      = src1->data;
     e.ne[0]     = src1->ne[0];
     e.ne[1]     = src1->ne[1];
