@@ -1828,6 +1828,13 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
     }
 }
 
+// Shared view inputs flag the root copy as an output. On a mixed token/embeddings batch the view only exists in that
+// graph, so the copy is an output no reserved layout planned and the graph is reallocated. Splits to or from an RPC
+// device (or a tensor-split device with an RPC lane) skip the sharing, so RPC graphs keep the layout they were reserved with (GGML_SCHED_NO_REALLOC CI).
+static bool ggml_backend_sched_is_rpc(ggml_backend_sched_t sched, int backend_id) {
+    return ggml_backend_dev_uses_rpc(ggml_backend_get_device(sched->backends[backend_id]));
+}
+
 static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, struct ggml_tensor * t, int backend_id) {
     ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
     ggml_backend_buffer_type_t buft = NULL;
@@ -2248,7 +2255,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         return e == NULL || atoi(e) != 0;
                     }();
                     struct ggml_tensor * root = src->view_src;
-                    const bool share_root = share_view_inputs && root != NULL && tensor_id_copy(src_id, cur_backend_id, 0) == NULL &&
+                    const bool share_root = share_view_inputs && root != NULL &&
+                        !ggml_backend_sched_is_rpc(sched, src_backend_id) && !ggml_backend_sched_is_rpc(sched, cur_backend_id) &&
+                        tensor_id_copy(src_id, cur_backend_id, 0) == NULL &&
                         src->view_offs == 0 && ggml_nbytes(src) == ggml_nbytes(root) && ggml_is_contiguous(src) && ggml_is_contiguous(root) &&
                         !(root->flags & GGML_TENSOR_FLAG_INPUT) && sched->hv_tensor_backend_ids[hash_id(root)] == src_backend_id &&
                         !ggml_backend_sched_buffer_supported(sched, root, cur_backend_id);

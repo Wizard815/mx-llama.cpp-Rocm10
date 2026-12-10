@@ -385,6 +385,23 @@ static ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t me
     return meta_dev_ctx->simple_devs[index];
 }
 
+// internal (used by the scheduler in ggml-backend.cpp): true for an RPC device, or a meta device with an RPC lane
+bool ggml_backend_dev_uses_rpc(ggml_backend_dev_t dev) {
+    if (dev == nullptr) {
+        return false;
+    }
+    if (ggml_backend_dev_is_meta(dev)) {
+        for (size_t i = 0; i < ggml_backend_meta_dev_n_devs(dev); i++) {
+            if (ggml_backend_dev_uses_rpc(ggml_backend_meta_dev_simple_dev(dev, i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+    const char * name = ggml_backend_dev_name(dev);
+    return name != nullptr && strncmp(name, "RPC", 3) == 0;
+}
+
 ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, size_t tps,
         ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud) {
