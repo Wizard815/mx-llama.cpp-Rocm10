@@ -223,6 +223,7 @@ public:
     uint32_t get_size() const;
     uint32_t get_n_planes() const;
     bool     uses_ring() const;
+    bool     get_rs_in_place() const; // every state of the ubatch is read from its own cell
 
     ggml_tensor * get_r_l(int32_t il) const;
     ggml_tensor * get_s_l(int32_t il) const;
@@ -238,6 +239,7 @@ public:
     void plan_snapshot_writes(int32_t * dst, uint32_t n_seqs, uint32_t n_snap) const;
 
     bool     get_rs_replay() const;
+    bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
 
 private:

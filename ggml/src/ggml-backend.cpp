@@ -75,7 +75,7 @@ static ggml_backend_buft_alloc_buffer_n_plan_t ggml_backend_buft_alloc_buffer_n_
         }
 
         // flush the current buffer if adding this tensor would exceed max_size
-        if (cur_buf_size > 0 && (cur_buf_size + this_size) > max_size) {
+        if (this_size > 0 && cur_buf_size > 0 && (cur_buf_size + this_size) > max_size) {
             plan.push_back({ cur_buf_size, first, i });
             cur_buf_size = this_size;
             first        = i;
@@ -478,6 +478,11 @@ void ggml_backend_tensor_set_async(ggml_backend_t backend, struct ggml_tensor * 
 void ggml_backend_tensor_get_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     GGML_ASSERT(backend);
     GGML_ASSERT(tensor);
+
+    if (size == 0) {
+        return;
+    }
+
     GGML_ASSERT(tensor->data != NULL && "tensor not allocated");
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor read out of bounds");
 
@@ -1823,6 +1828,13 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
     }
 }
 
+// Shared view inputs flag the root copy as an output. On a mixed token/embeddings batch the view only exists in that
+// graph, so the copy is an output no reserved layout planned and the graph is reallocated. Splits to or from an RPC
+// device (or a tensor-split device with an RPC lane) skip the sharing, so RPC graphs keep the layout they were reserved with (GGML_SCHED_NO_REALLOC CI).
+static bool ggml_backend_sched_is_rpc(ggml_backend_sched_t sched, int backend_id) {
+    return ggml_backend_dev_uses_rpc(ggml_backend_get_device(sched->backends[backend_id]));
+}
+
 static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, struct ggml_tensor * t, int backend_id) {
     ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
     ggml_backend_buffer_type_t buft = NULL;
@@ -2116,9 +2128,20 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int * cur_backend_id = &tensor_backend_id(node);
-        if (node->view_src != NULL && *cur_backend_id == -1) {
-            *cur_backend_id = tensor_backend_id(node->view_src);
-            SET_CAUSE(node, "4.vsrc");
+        if (node->view_src != NULL) {
+            const int view_backend_id = tensor_backend_id(node->view_src);
+            if (view_backend_id != -1 && (*cur_backend_id == -1 || !ggml_backend_sched_buffer_supported(sched, node->view_src, *cur_backend_id))) {
+                // An in-place result must be written to the original buffer even if the scheduler copies its inputs.
+                *cur_backend_id = -1;
+                ggml_backend_sched_set_if_supported(sched, node, view_backend_id, cur_backend_id);
+                for (int b = 0; b < sched->n_backends && *cur_backend_id == -1; b++) {
+                    if (ggml_backend_sched_buffer_supported(sched, node->view_src, b)) {
+                        ggml_backend_sched_set_if_supported(sched, node, b, cur_backend_id);
+                    }
+                }
+                GGML_ASSERT(*cur_backend_id != -1);
+                SET_CAUSE(node, "4.vsrc");
+            }
         }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
@@ -2232,7 +2255,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         return e == NULL || atoi(e) != 0;
                     }();
                     struct ggml_tensor * root = src->view_src;
-                    const bool share_root = share_view_inputs && root != NULL && tensor_id_copy(src_id, cur_backend_id, 0) == NULL &&
+                    const bool share_root = share_view_inputs && root != NULL &&
+                        !ggml_backend_sched_is_rpc(sched, src_backend_id) && !ggml_backend_sched_is_rpc(sched, cur_backend_id) &&
+                        tensor_id_copy(src_id, cur_backend_id, 0) == NULL &&
                         src->view_offs == 0 && ggml_nbytes(src) == ggml_nbytes(root) && ggml_is_contiguous(src) && ggml_is_contiguous(root) &&
                         !(root->flags & GGML_TENSOR_FLAG_INPUT) && sched->hv_tensor_backend_ids[hash_id(root)] == src_backend_id &&
                         !ggml_backend_sched_buffer_supported(sched, root, cur_backend_id);

@@ -309,6 +309,9 @@ extern "C" {
 #    define GGML_BACKEND_DL_SCORE_IMPL(score_fn)
 #endif
 
+    // internal: true for an RPC device, or a meta (tensor-split) device with an RPC lane
+    bool ggml_backend_dev_uses_rpc(ggml_backend_dev_t dev);
+
 #ifdef  __cplusplus
 }
 #endif

@@ -128,6 +128,12 @@ no rebuild. Defaults are what a plain launch gets.
 | `GGML_FA_TILE_GFX906=1` | off | tile FA head 256, 2 Q heads per block: rayakame's MI50 rows for 1..8 tokens (128 threads, nbatch_K 32); used for 1 token always and for 2..8 tokens from 1024 K/V rows on. Off = the GCN table. Off by default: on this fork's MI50s (2026-11-27 A/B) GQA 2 at 1..8 tokens was 5-33% slower from 1024 K/V rows on, faster only at 512 rows. 2 heads per block means GQA 2 (or 10, 14, ...); GQA 6 gets there only with `GGML_CUDA_FA_GQA_PAD=0`, since by default 1..8 tokens of GQA 3 and 5..7 are padded to 4/8 heads per block. Quantized K/V at 1..2 tokens use the vec kernel instead |
 | `GGML_FA_KV_PREFETCH=0` or a mask | 32 (9+ tokens) | tile FA head 256, 2 Q heads per block (same GQA limits as above; GQA 6 from 9 tokens on uses it with the 32-column GCN row): load the next K/V chunk into registers while the current one is computed. Same math; results can differ in the last bits where a variant's occupancy changes the number of parallel blocks. The value is a bit mask of the column counts that prefetch (62 = all); 1 token from 32K K/V rows on never prefetches. Only 32 columns measured faster on MI50 (16 tokens GQA 6: -11% FA time f16, -7% q8_0), so the other widths are opt-in |
 | `GGML_CUDA_UPLOAD_RING=1` | off | small `set_tensor` uploads (up to 1 MiB, the graph inputs of every token) go through an 8 MiB pinned ring on a per-device upload stream, with no host sync per upload; every later reader of that device's memory waits on the upload event. Not with `GGML_CUDA_NO_PINNED=1` |
+| `GGML_CUDA_GDN_PROLOGUE=1` | off on wave64 | upstream's fused GDN prologue (q/k/g/beta read raw, #33868, #34076). On gfx906 it would bypass the fork's colthread and chunked GDN kernels, so it is opt-in until an MI50 A/B |
+| `GGML_MMVQ_GCN_MAX_Q4_0=4` | 8 | Q4_0 (and `_Q4_1`) mat-vec to MMQ crossover. Upstream #33448 switches Vega20 to MMQ above 4 columns for Q4_0/Q4_1 and above 5 for the K-quants; the fork keeps its own per-type GCN table (row-group mat-vec is faster at 2..8 columns), so try upstream's values with these variables |
+| `GGML_CUDA_CPY_VEC=0` | on | same-type strided 2D CPY/CONT (e.g. the attention gate CONT) as uint4/u32 row copies without 64-bit index divisions (rayakame v0.8.0, 805a5ca0) |
+| `GGML_FA_NO_SPLIT=0` | on | FA: no KV split (parallel_blocks = 1) when the query tiles fill 2 waves (4 above 4096 KV rows), mask scan from 256 queries, longest causal tiles first in the tile kernel; GCN only (rayakame v0.8.0, 828de827) |
+| `GGML_CUDA_RMS_NORM_MB=0` | on | RMS norm (and norm x weight) of 1..8 F32 rows with 4096+ columns spread over up to 32 wave64 blocks that meet at a per-stream L2 slot; skipped while concurrent streams run (rayakame v0.8.0, d3487591; the fork port leaves out the q8_1 and residual variants) |
+| `GGML_CUDA_TOPK_MOE_WAVE=0` | on | top-k MoE routing for 512 experts, top-10 (Qwen3.5/Qwen4 MoE) in one wave64 per row on Vega20, no bias or groups (vega fcc5218b..3be5bd77) |
 | `GGML_HIP_GRAPH_REINSTANTIATE=1` | off | re-instantiate HIP graphs instead of `hipGraphExecUpdate`, which leaks ~1 MiB per request on ROCm (issue 10713) |
 
 Build-time A/B options (not on by default until measured on MI50; Docker: `GFX906_HIP_FLAGS` / `GFX906_HIP_MAX_ILP` in `.env`):
@@ -135,7 +141,7 @@ Build-time A/B options (not on by default until measured on MI50; Docker: `GFX90
 | Build option | Default | Effect |
 |---|---|---|
 | `-DGGML_HIP_FA_VEC_MIN_BLOCKS=2` or `4` | 1 | FA vec kernel occupancy (llama-of-vega measured 4 faster; with ROCm 6.4 clang this fork's q8_0/turbo vec kernels then spill 200-1100 bytes per lane) |
-| `-DGGML_HIP_DPP_REDUCE=1` | off | warp sums with DPP/swizzle instead of LDS shuffles (upstream PR #32215, +5% tg on MI100; not bit-identical) |
+| `-DGGML_HIP_DPP_REDUCE=0` | on (DPP) | warp sums with DPP/swizzle instead of LDS shuffles; upstream merged PR #32215 with DPP on for HIP (+5% tg on MI100, not bit-identical to the shuffles), so the fork follows it since the 2026-12 upstream merge; `=0` goes back to the shuffles |
 | `-DGGML_HIP_MAX_ILP=ON` | OFF | max-ilp per file except `mmvq.cu`; drop the global `-amdgpu-sched-strategy=max-ilp` from the HIP flags then |
 
 Checking the FA tile rows and K/V prefetch on MI50: `scripts/gfx906-fa-prefetch-ab.sh` builds

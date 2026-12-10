@@ -168,7 +168,7 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
     const uint32_t dst_s1 = dst->nb[1] / sizeof(float);
     for (int64_t col = 0; col < ne11; col += chunk_ne11) {
         const int64_t iter_ne11 = std::min(chunk_ne11, ne11 - col);
-        quantize_mmq_q8_1_cuda((const float *) src1->data + col*s11, nullptr, src1_q8_1.get(),
+        quantize_mmq_q8_1_cuda((const float *) src1->data + col*s11, GGML_TYPE_F32, nullptr, src1_q8_1.get(),
             src0->type, ne10, s11, s12, s13, ne10_padded, iter_ne11, ne12, ne13, stream);
 
         for (int64_t i3 = 0; i3 < ne13; i3++) {

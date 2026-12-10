@@ -834,7 +834,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return BEST_FATTN_KERNEL_NONE;
 #endif// FLASH_ATTN_AVAILABLE
 
-    if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
+    // fork: the FA kernels here predate upstream's FA bias support (#33063, #33178), dense or indexed
+    if (ggml_flash_attn_ext_has_bias(dst)) {
         return BEST_FATTN_KERNEL_NONE;
     }
 

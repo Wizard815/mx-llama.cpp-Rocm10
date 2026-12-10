@@ -5,8 +5,9 @@ set(LLAMA_UI_GZIP      ON                  CACHE BOOL   "Apply gzip compress to 
 # This fork's build number never matches an upstream release, so the asset download would fall
 # back to "latest", whose layout can be newer than this tree's UI check expects (it broke every
 # fresh build when upstream moved to SvelteKit 3 on 2026-11-17). Pin the assets to the upstream
-# release last merged through mx (b12500). Bump it whenever mx is merged.
-set(LLAMA_UI_HF_VERSION "b12500"           CACHE STRING "Prebuilt UI asset release to download (empty = from the build number)")
+# release last merged (b13133, 2026-12-09). Bump it whenever mx is merged.
+set(LLAMA_UI_HF_VERSION "b13133"           CACHE STRING "Prebuilt UI asset release to download (empty = from the build number)")
+set(LLAMA_UI_HUGGING_FACE ON               CACHE BOOL   "Include the optional Share to Hugging Face button, and its sign-in, in a UI built from source (the prebuilt UI has them); nothing is uploaded unless a user shares a conversation themselves")
 
 # Backward compat: forward old var to new one
 if(DEFINED LLAMA_BUILD_WEBUI)
@@ -86,6 +87,7 @@ add_custom_target(llama-ui-assets ALL
         "-DHF_ENABLED=${LLAMA_USE_PREBUILT_UI}"
         "-DBUILD_UI=${LLAMA_BUILD_UI}"
         "-DLLAMA_UI_GZIP=${LLAMA_UI_GZIP}"
+        "-DLLAMA_UI_HUGGING_FACE=${LLAMA_UI_HUGGING_FACE}"
         -P "${PROJECT_SOURCE_DIR}/scripts/ui-assets.cmake"
     COMMENT "Provisioning UI assets"
     VERBATIM

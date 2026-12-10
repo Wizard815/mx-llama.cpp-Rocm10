@@ -155,6 +155,13 @@ static __device__ __forceinline__ void ggml_cuda_pdl_lc() {
 #endif // defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 }
 
+// PDL and __restrict__ need to be mutually exclusive, see https://github.com/ggml-org/llama.cpp/pull/24030
+# if (defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER)
+# define GGML_CUDA_RESTRICT
+# else
+# define GGML_CUDA_RESTRICT __restrict__
+# endif // defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+
 #ifdef __CUDA_ARCH_LIST__
 constexpr bool ggml_cuda_has_arch_impl(int) {
     return false;
@@ -416,6 +423,11 @@ static bool ggml_cuda_is_aligned(const ggml_tensor * tensor, const size_t alignm
            tensor->nb[3] % alignment == 0;
 }
 
+static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
+    return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
+           t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
+}
+
 static constexpr __device__ int ggml_cuda_get_physical_warp_size() {
 #if defined(GGML_USE_HIP) && (defined(__GFX9__) || defined(__GFX8__))
     return 64;
@@ -516,13 +528,14 @@ struct ggml_cuda_unroll<1> {
     }
 };
 
-// Warp sum. -DGGML_HIP_DPP_REDUCE=1 (HIP builds) does the steps within 16-lane rows with DPP lane moves and the
-// cross-row steps with row_bcast (wave64) or a DS swizzle (width 32) instead of LDS-backed shuffles (ggml-org
-// PR #32215, draft: +5% tg at 32K depth on MI100). Every lane gets the full sum as before, but the additions run
-// in another order, so results are not bit-identical to the shuffle version. Off by default until measured on MI50.
-template<typename T, int width>
+// Warp sum. On HIP the steps within 16-lane rows use DPP lane moves and the cross-row steps row_bcast (wave64)
+// or a DS swizzle (width 32) instead of LDS-backed shuffles (ggml-org PR #32215, on by default upstream).
+// Every lane gets the full sum unless only_lane0_is_used, but the additions run in another order, so results are
+// not bit-identical to the shuffle version. Build with -DGGML_HIP_DPP_REDUCE=0 to go back to the shuffles.
+// If only_lane0_is_used is set to true, then the performance can be better but only lane 0 is guaranteed to have the correct result.
+template<typename T, int width, bool only_lane0_is_used = false>
 static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
-#if defined(GGML_USE_HIP) && defined(GGML_HIP_DPP_REDUCE) && GGML_HIP_DPP_REDUCE
+#if defined(GGML_USE_HIP) && !(defined(GGML_HIP_DPP_REDUCE) && GGML_HIP_DPP_REDUCE == 0)
     if constexpr (width <= 64 && width <= ggml_cuda_get_physical_warp_size()) {
         static_assert(width >= 2 && width <= 64 && (width & (width - 1)) == 0, "width must be a power of two between 2 and 64");
         x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_1032>(x);
@@ -538,14 +551,18 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
         if constexpr (width == 64) {
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15>(x);
             x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31>(x);
-            return ggml_cuda_shfl(x, 63, 64);
+            if constexpr (only_lane0_is_used) {
+                return ggml_hip_dpp_update<GGML_HIP_DPP_WAVE_ROR_1>(x);
+            } else {
+                return ggml_cuda_shfl(x, 63, 64);
+            }
         }
         if constexpr (width == 32) {
             return x + ggml_hip_swizzle<GGML_HIP_SWIZZLE_SWAP16>(x);
         }
         return x;
     } else
-#endif // defined(GGML_USE_HIP) && GGML_HIP_DPP_REDUCE
+#endif // defined(GGML_USE_HIP) && GGML_HIP_DPP_REDUCE != 0
     {
 #pragma unroll
         for (int offset = width/2; offset > 0; offset >>= 1) {
@@ -555,24 +572,24 @@ static __device__ __forceinline__ T warp_reduce_sum_impl(T x) {
     }
 }
 
-template<int width = WARP_SIZE>
+template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ int warp_reduce_sum(int x) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     return __reduce_add_sync(GGML_CUDA_FULL_THREAD_MASK, x);
 #else
-    return warp_reduce_sum_impl<int, width>(x);
+    return warp_reduce_sum_impl<int, width, only_lane0_is_used>(x);
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 }
 
-template<int width = WARP_SIZE>
+template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ float warp_reduce_sum(float x) {
-    return warp_reduce_sum_impl<float, width>(x);
+    return warp_reduce_sum_impl<float, width, only_lane0_is_used>(x);
 }
 
-template<int width = WARP_SIZE>
+template<int width = WARP_SIZE, bool only_lane0_is_used = false>
 static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
-    a.x = warp_reduce_sum_impl<float, width>(a.x);
-    a.y = warp_reduce_sum_impl<float, width>(a.y);
+    a.x = warp_reduce_sum_impl<float, width, only_lane0_is_used>(a.x);
+    a.y = warp_reduce_sum_impl<float, width, only_lane0_is_used>(a.y);
     return a;
 }
 
@@ -628,6 +645,33 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
 
 template<typename T, int width = WARP_SIZE>
 static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
+    static_assert(width <= ggml_cuda_get_physical_warp_size(), "width must not exceed the physical warp size");
+#if defined(GGML_USE_HIP)
+    if constexpr (std::is_same_v<T, float> && (width == 32 || width == 64)) {
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_1, 0xf, false>(x);
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_2, 0xf, false>(x);
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_4, 0xf, false>(x);
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_SHR_8, 0xf, false>(x);
+
+#if defined(GCN) || defined(CDNA)
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_15, 0xa, false>(x);
+        if constexpr (width == 64) {
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_ROW_BCAST_31, 0xc, false>(x);
+        }
+#else
+        // Propagate the previous 16-lane row sum to rows 1 and 3.
+        const float sum_16 = __uint_as_float(__builtin_amdgcn_permlanex16(0u, __float_as_uint(x), 0xffffffffu, 0xffffffffu, false, false));
+        x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_ID, 0xa, false>(sum_16);
+
+        if constexpr (width == 64) {
+            // Propagate the lower 32-lane sum to rows 2 and 3.
+            const float sum_32 = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), 31));
+            x += ggml_hip_dpp_update<GGML_HIP_DPP_QUAD_PERM_ID, 0xc, false>(sum_32);
+        }
+#endif // defined(GCN) || defined(CDNA)
+        return x;
+    }
+#endif // defined(GGML_USE_HIP)
     const int lane_id = threadIdx.x % width;
 #pragma unroll
     for (int offset = 1; offset < width; offset <<= 1) {
@@ -888,8 +932,10 @@ static __device__ __forceinline__ void ggml_cuda_mad(half2 & acc, const half2 v,
 //     Due to the strict aliasing rule the compiler can do incorrect optimizations if src and dst have different types.
 //     The function is intended for copies between registers and SRAM/VRAM to make the compiler emit the right instructions.
 //     If dst and src point at different address spaces then they are guaranteed to not be aliased.
+// With PDL the source may be written by the previous kernel, __restrict__ would let the compiler hoist the load
+//     above ggml_cuda_pdl_sync() as a read-only (non-coherent) load, see GGML_CUDA_RESTRICT.
 template <int nbytes, int alignment = 0>
-static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * __restrict__ dst, const void * __restrict__ src) {
+static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * GGML_CUDA_RESTRICT dst, const void * GGML_CUDA_RESTRICT src) {
     static_assert(
         nbytes <= ggml_cuda_get_max_cpy_bytes() || alignment == 0,
         "You are misusing the alignment parameter for ggml_cuda_memcpy_1. "
@@ -1342,6 +1388,7 @@ struct ggml_cuda_device_info {
         size_t  smpb;                           // max. shared memory per block
         size_t  smpbo;                          // max. shared memory per block (with opt-in)
         bool    integrated;                     // Device is integrated as opposed to discrete
+        enum ggml_backend_dev_type type;        // GPU or IGPU, from cudaDeviceProp::integrated
         bool    vmm;                            // virtual memory support
         size_t  vmm_granularity;                // granularity of virtual memory
         size_t  total_vram;
@@ -1450,6 +1497,9 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+// defined in internal-ops.cuh
+struct ggml_cuda_internal_async;
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1496,6 +1546,9 @@ struct ggml_backend_cuda_context {
     // comment at ggml_backend_cuda_set_tensor_2d_async for the why.
     void * hip_set2d_scratch_ptr = nullptr;
     size_t hip_set2d_scratch_cap = 0;
+    static constexpr int    RMS_NORM_MB_MAX_ROWS   = 8;
+    static constexpr size_t RMS_NORM_MB_SLOT_BYTES = 144;
+    void * rms_norm_mb_slots[GGML_CUDA_MAX_DEVICES] = {};
 #endif
 
     int curr_stream_no = 0;
@@ -1525,6 +1578,7 @@ struct ggml_backend_cuda_context {
     explicit ggml_backend_cuda_context(int device, bool copy_only = false);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+    std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
     // Quantized copies of activations already produced during this graph
     // evaluation, so repeated matmuls off one activation quantize it once.
@@ -1563,11 +1617,29 @@ struct ggml_backend_cuda_context {
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+#if defined(GGML_USE_HIP)
+            // Allocate all per-stream slots once before any graph capture starts on stream 0.
+            if (stream == 0 && rms_norm_mb_slots[device] == nullptr && GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[device].cc)) {
+                const size_t bytes = GGML_CUDA_MAX_STREAMS * RMS_NORM_MB_MAX_ROWS * RMS_NORM_MB_SLOT_BYTES;
+                CUDA_CHECK(cudaMalloc(&rms_norm_mb_slots[device], bytes));
+                CUDA_CHECK(cudaMemsetAsync(rms_norm_mb_slots[device], 0, bytes, streams[device][0]));
+            }
+#endif
         }
         return streams[device][stream];
     }
 
     cudaStream_t stream() { return stream(device, curr_stream_no); }
+
+#if defined(GGML_USE_HIP)
+    void * rms_norm_mb_scratch() {
+        stream(device, 0);
+        if (rms_norm_mb_slots[device] == nullptr) {
+            return nullptr;
+        }
+        return (char *) rms_norm_mb_slots[device] + (size_t) curr_stream_no * RMS_NORM_MB_MAX_ROWS * RMS_NORM_MB_SLOT_BYTES;
+    }
+#endif
 
     ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
 
@@ -1691,13 +1763,6 @@ struct ggml_cuda_pdl_config {
 bool ggml_cuda_kernel_can_use_pdl(const void * kernel);
 
 #endif //defined(GGML_CUDA_USE_PDL)
-
-// PDL and __restrict__ need to be mutually exclusive, see https://github.com/ggml-org/llama.cpp/pull/24030
-# if (defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER)
-# define GGML_CUDA_RESTRICT
-# else
-# define GGML_CUDA_RESTRICT __restrict__
-# endif // defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 
 template<typename Kernel, typename... Args>
 static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_kernel_launch_params & launch_params, Args&&... args) {

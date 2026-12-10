@@ -649,7 +649,7 @@ static inline block_q8_1 * repack_quantize_src1_q8_1(
         dstq = fallback.get();
     }
     if (!hit) {
-        quantize_row_q8_1_cuda((const float *) src1->data, dstq,
+        quantize_row_q8_1_cuda(src1->data, src1->type, dstq,
             ne10, s11, s12, s13, ne10_padded, nrows, ne2, ne3, stream);
     }
     return dstq;

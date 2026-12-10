@@ -16,7 +16,7 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
 
     for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
         const float val = rowx[col];
-        if (val > maxval) {
+        if (val > maxval || (argmax < 0 && val == maxval)) {
             maxval = val;
             argmax = col;
         }

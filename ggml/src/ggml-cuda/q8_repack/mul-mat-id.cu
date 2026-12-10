@@ -271,7 +271,7 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(),
         (size_t) n_cols * n_groups * sizeof(block_q8_1_mmq_h));
     {
-        quantize_mmq_q8_1_cuda((const float *) src1->data, nullptr, src1_q8_1.get(),
+        quantize_mmq_q8_1_cuda(src1->data, GGML_TYPE_F32, nullptr, src1_q8_1.get(),
             src0->type, ne10, s11, s11 * n_cols, s11 * n_cols, ne10_padded,
             n_cols, 1, 1, stream);
     }
