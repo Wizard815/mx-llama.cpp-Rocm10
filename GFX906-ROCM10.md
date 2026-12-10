@@ -134,6 +134,12 @@ no rebuild. Defaults are what a plain launch gets.
 | `GGML_FA_NO_SPLIT=0` | on | FA: no KV split (parallel_blocks = 1) when the query tiles fill 2 waves (4 above 4096 KV rows), mask scan from 256 queries, longest causal tiles first in the tile kernel; GCN only (rayakame v0.8.0, 828de827) |
 | `GGML_CUDA_RMS_NORM_MB=0` | on | RMS norm (and norm x weight) of 1..8 F32 rows with 4096+ columns spread over up to 32 wave64 blocks that meet at a per-stream L2 slot; skipped while concurrent streams run (rayakame v0.8.0, d3487591; the fork port leaves out the q8_1 and residual variants) |
 | `GGML_CUDA_TOPK_MOE_WAVE=0` | on | top-k MoE routing for 512 experts, top-10 (Qwen3.5/Qwen4 MoE) in one wave64 per row on Vega20, no bias or groups (vega fcc5218b..3be5bd77) |
+| `GGML_CUDA_Q4_TILES=0` | on | Q4_0/Q4_1 weights not repacked into 64-row tiles (rayakame v0.8.0 c4f7bdef). `=2` also tiles any non-compute tensor, for test-backend-ops |
+| `GGML_CUDA_Q8_TILES=0` | on | Q8_0 weights not tiled (15dc508f); dense Q8_0 then goes back to the q8_repack buffer type |
+| `GGML_CUDA_KQUANT_TILES=0` | on | Q2_K..Q6_K weights not tiled (0bc9be2a); dense Q4_K/Q5_K/Q6_K then go back to the q8_repack buffer type |
+| `GGML_CUDA_IQ_TILES=0` | on | IQ1_S..IQ4_XS weights not tiled (b29a39f1). IQ4_NL is never tiled |
+| `GGML_CUDA_TILE_LDS_MV=0`, `GGML_CUDA_TILE_LDS_MV_MIN=n`, `GGML_CUDA_TILE_SINGLE_PASS=0` | on, 8 (Q8_0: 9), on | tile mat-vec shapes: LDS-staged activations from n columns, one pass for up+gate at 8..16 columns |
+| `GGML_CUDA_<FAMILY>_TILES_SPLITK=0`, `GGML_CUDA_<FAMILY>_TILES_GEMM128_MIN=n` | on, 97 (Q8: 113) | FAMILY = Q4, Q8, KQUANT, IQ: split-K of the tile mat-vec/mid GEMM, column count where the 64x128 GEMM starts |
 | `GGML_HIP_GRAPH_REINSTANTIATE=1` | off | re-instantiate HIP graphs instead of `hipGraphExecUpdate`, which leaks ~1 MiB per request on ROCm (issue 10713) |
 
 Build-time A/B options (not on by default until measured on MI50; Docker: `GFX906_HIP_FLAGS` / `GFX906_HIP_MAX_ILP` in `.env`):
@@ -149,6 +155,30 @@ Checking the FA tile rows and K/V prefetch on MI50: `scripts/gfx906-fa-prefetch-
 FLASH_ATTN_EXT against the CPU and times the head-256 cases with the switches above off and on
 (including `GGML_CUDA_FA_GQA_PAD=0`), and runs llama-bench when `MODEL` is set. Results go to
 `fa-ab-<date>/summary.md`. `DEVICES="0 1"` runs each card.
+
+## 64-row tiled weights (test branch)
+
+Port of rayakame/llama.cpp-gfx906 v0.8.0 (c4f7bdef, 15dc508f, 0bc9be2a, b29a39f1, files
+`ggml/src/ggml-cuda/mmvq-*-tiles.cu`). A dense 2D weight (`*.weight`, rows a multiple of 64,
+no experts) of Q4_0, Q4_1, Q8_0, Q2_K..Q6_K or IQ1_S..IQ4_XS is repacked in place on the GPU
+after upload into 64-row slabs, so wave64 loads coalesce. Mat-vec up to 16 columns, a mid
+GEMM with split-K up to 96 (Q8_0: 112) columns, a 64x128 GEMM above, and up+gate+GLU in one
+kernel.
+
+The framework under it (`weight-tiles.cu`, rayakame's "planes"): a registry of the repacked
+ranges converts get/set_tensor to the canonical layout, an epoch recaptures HIP graphs when a
+weight changes layout, GET_ROWS weights go back to canonical before a graph runs, and every
+other reader gets a canonical copy. Not ported: rayakame's Q8_0/Q6_K planes kernels (the tiles
+and the q8_repack buffer type cover these weights) and the q8_1 emission of the fused GLU
+output (the `*_TILES_GATE_Q8` switches have no effect here).
+
+The tiles take dense Q8_0 and K-quant weights from the q8_repack buffer type; MoE expert
+weights and IQ4_NL stay there. Turning a family off gives its weights back. Under
+`-sm tensor` the meta device still sends the repack types to the q8_repack buffer type.
+
+Not measured on MI50 yet. `scripts/gfx906-tiles-ab.sh` checks the tile kernels against the
+CPU (test-backend-ops MUL_MAT and GET_ROWS with the tiles forced on test tensors) and runs
+llama-bench with the tiles on and off.
 
 ## Build
 
