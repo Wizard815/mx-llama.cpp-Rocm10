@@ -30,7 +30,7 @@ COPY . .
 
 RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
     cmake -S . -B build -GNinja \
-      -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DGGML_HIP_RCCL=ON \
+      -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DGGML_HIP_RCCL=ON -DGGML_RPC=ON \
       -DAMDGPU_TARGETS="${AMDGPU_TARGETS}" -DCMAKE_BUILD_TYPE=Release -DHIP_COMPILER=clang \
       -DCMAKE_CXX_FLAGS="-O3 -Wno-unused-command-line-argument" \
       -DCMAKE_HIP_FLAGS="${HIP_FLAGS}" \
@@ -40,7 +40,7 @@ RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
     && cmake --build build --config Release -j"$(nproc)" \
     && mkdir -p /app \
     && rm -f /app/libggml*.so* /app/libllama*.so* /app/libmtmd*.so* \
-    && cp build/bin/llama-server build/bin/llama-cli build/bin/llama-bench /app/ \
+    && cp build/bin/llama-server build/bin/llama-cli build/bin/llama-bench build/bin/ggml-rpc-server /app/ \
     && cp -P build/bin/*.so* /app/ \
     && ls -l /app/llama-server /app/libggml-hip.so
 
