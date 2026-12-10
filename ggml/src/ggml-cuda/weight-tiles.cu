@@ -1,4 +1,5 @@
 #include "weight-tiles.cuh"
+#include "mmvq-q4-tiles.cuh"
 
 #include <atomic>
 
@@ -35,7 +36,7 @@ struct tiles_family {
     ggml_cuda_##p##_tiles_can_run, ggml_cuda_mul_mat_##p##_tiles, ggml_cuda_##p##_tiles_nbytes, ggml_cuda_##p##_tiles_unpack }
 
 static const tiles_family tiles_families[] = {
-    { nullptr },
+    TILES_FAMILY(q4),
 };
 
 #undef TILES_FAMILY
