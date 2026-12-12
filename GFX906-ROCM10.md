@@ -143,6 +143,7 @@ Build-time A/B options (not on by default until measured on MI50; Docker: `GFX90
 |---|---|---|
 | `-DGGML_HIP_FA_VEC_MIN_BLOCKS=2` or `4` | 1 | FA vec kernel occupancy (llama-of-vega measured 4 faster; with ROCm 6.4 clang this fork's q8_0/turbo vec kernels then spill 200-1100 bytes per lane) |
 | `-DGGML_HIP_DPP_REDUCE=0` | on (DPP) | warp sums with DPP/swizzle instead of LDS shuffles; upstream merged PR #32215 with DPP on for HIP (+5% tg on MI100, not bit-identical to the shuffles), so the fork follows it since the 2026-12 upstream merge; `=0` goes back to the shuffles |
+| `-DGGML_RP_KQ_DENSE_NRL=8`, `-DGGML_RP_KQ_DENSE_MINB=1`, `-DGGML_RP_KQ_DENSE_TN=1` (in `CMAKE_HIP_FLAGS`) | 4, 2, 2 | dense prefill tile (128+ tokens) of the repacked Q4_K/Q5_K/Q6_K weights, like the `GGML_RP_Q8_DENSE_*` values of Q8_0 in `q8_repack/repack-gcn-tune.h`. With LLVM 18 the default tile spills 81-88 VGPRs per lane for these types and NRL 8 or MINB 1 spills none; not checked with the ROCm 10 compiler and not timed on MI50. Build with `-DGGML_HIP_EXPORT_METRICS=ON` to see the spills of `mmq_gemm_repacked<false, 2, 4, (ggml_type)12/13/14, 2>`, check results with `test-backend-ops -o MUL_MAT_REPACK` |
 | `-DGGML_HIP_MAX_ILP=ON` | OFF | max-ilp per file except `mmvq.cu`; drop the global `-amdgpu-sched-strategy=max-ilp` from the HIP flags then |
 
 Checking the FA tile rows and K/V prefetch on MI50: `scripts/gfx906-fa-prefetch-ab.sh` builds

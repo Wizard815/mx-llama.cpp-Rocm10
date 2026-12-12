@@ -375,6 +375,8 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
         const int bn = 64 * MMQ_RP_Q8_TN;
         const dim3 grid((ne01 + mmq_bm - 1) / mmq_bm,
                         (ne11 + bn - 1) / bn, 1);
+        // Q4_K, Q5_K, Q6_K tile from repack-gcn-tune.h
+        const dim3 grid_kq((ne01 + mmq_bm - 1) / mmq_bm, (ne11 + 64 * GGML_RP_KQ_DENSE_TN - 1) / (64 * GGML_RP_KQ_DENSE_TN), 1);
         switch (src0->type) {
             case GGML_TYPE_Q8_0: {
                 // tile from repack-gcn-tune.h (default = MMQ_RP_Q8_TN / MMQ_RP_Q8_NROW_LANES)
@@ -401,17 +403,17 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
                     nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, (uint32_t) ne01);
                 break;
             case GGML_TYPE_Q5_K:
-                mmq_gemm_repacked<false, MMQ_RP_Q8_TN, nrl, GGML_TYPE_Q5_K><<<grid, dim3(64, nrl), 0, stream>>>(
+                mmq_gemm_repacked<false, GGML_RP_KQ_DENSE_TN, GGML_RP_KQ_DENSE_NRL, GGML_TYPE_Q5_K, GGML_RP_KQ_DENSE_MINB><<<grid_kq, dim3(64, GGML_RP_KQ_DENSE_NRL), 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11,
                     nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, (uint32_t) ne01);
                 break;
             case GGML_TYPE_Q4_K:
-                mmq_gemm_repacked<false, MMQ_RP_Q8_TN, nrl, GGML_TYPE_Q4_K><<<grid, dim3(64, nrl), 0, stream>>>(
+                mmq_gemm_repacked<false, GGML_RP_KQ_DENSE_TN, GGML_RP_KQ_DENSE_NRL, GGML_TYPE_Q4_K, GGML_RP_KQ_DENSE_MINB><<<grid_kq, dim3(64, GGML_RP_KQ_DENSE_NRL), 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11,
                     nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, (uint32_t) ne01);
                 break;
             case GGML_TYPE_Q6_K:
-                mmq_gemm_repacked<false, MMQ_RP_Q8_TN, nrl, GGML_TYPE_Q6_K><<<grid, dim3(64, nrl), 0, stream>>>(
+                mmq_gemm_repacked<false, GGML_RP_KQ_DENSE_TN, GGML_RP_KQ_DENSE_NRL, GGML_TYPE_Q6_K, GGML_RP_KQ_DENSE_MINB><<<grid_kq, dim3(64, GGML_RP_KQ_DENSE_NRL), 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11,
                     nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, (uint32_t) ne01);
                 break;
