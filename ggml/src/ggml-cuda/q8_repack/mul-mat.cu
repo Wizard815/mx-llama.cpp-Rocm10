@@ -123,6 +123,10 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
     // Multi-token: grouped MMQ Q8_1 layout for the tiled GEMM.
     const uint64_t n_groups   = (uint64_t) ne10_padded / (4 * QK8_1);
 
+    const int64_t s11 = src1->nb[1] / sizeof(float);
+    const int64_t s12 = src1->nb[2] / sizeof(float);
+    const int64_t s13 = src1->nb[3] / sizeof(float);
+
     int64_t chunk_ne11 = ctx.repack_workspace_cols_cap > 0 ?
         std::min(ne11, ctx.repack_workspace_cols_cap) : ne11;
     ggml_cuda_pool_alloc<block_q8_1_mmq_h> src1_q8_1(ctx.pool());
@@ -130,7 +134,17 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
         return src1_q8_1.try_alloc(ne13 * ne12 * chunk_ne11 * n_groups) != nullptr;
     };
 
-    if (!try_workspace()) {
+    // q/k/v and gate/up read one activation back to back: share its grouped Q8_1 copy, as stock MMQ does.
+    // The variant holds the ds layout, a canonical MMQ entry never has the same size (it is padded).
+    block_q8_1_mmq_h * src1_q8_1_cached = nullptr;
+    bool               src1_q8_1_hit    = false;
+    if (repack_q8_1_cache_gemm() && chunk_ne11 == ne11) {
+        src1_q8_1_cached = (block_q8_1_mmq_h *) ggml_cuda_q8_1_cache_acquire(ctx, src1,
+            1 + (int) mmq_get_q8_1_ds_layout(src0->type), ne10_padded, s11, s12, s13,
+            (size_t) (ne13 * ne12 * ne11 * n_groups) * sizeof(block_q8_1_mmq_h), src1_q8_1_hit);
+    }
+
+    if (src1_q8_1_cached == nullptr && !try_workspace()) {
         // Cached activation conversions are optional. Their consumers precede
         // this operation on the same stream, so they can be released before a
         // required repack conversion is split.
@@ -162,18 +176,18 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
         }
     }
 
-    const int64_t s11 = src1->nb[1] / sizeof(float);
-    const int64_t s12 = src1->nb[2] / sizeof(float);
-    const int64_t s13 = src1->nb[3] / sizeof(float);
+    block_q8_1_mmq_h * src1_q8_1_d = src1_q8_1_cached != nullptr ? src1_q8_1_cached : src1_q8_1.get();
     const uint32_t dst_s1 = dst->nb[1] / sizeof(float);
     for (int64_t col = 0; col < ne11; col += chunk_ne11) {
         const int64_t iter_ne11 = std::min(chunk_ne11, ne11 - col);
-        quantize_mmq_q8_1_cuda((const float *) src1->data + col*s11, GGML_TYPE_F32, nullptr, src1_q8_1.get(),
-            src0->type, ne10, s11, s12, s13, ne10_padded, iter_ne11, ne12, ne13, stream);
+        if (!src1_q8_1_hit) {
+            quantize_mmq_q8_1_cuda((const float *) src1->data + col*s11, GGML_TYPE_F32, nullptr, src1_q8_1_d,
+                src0->type, ne10, s11, s12, s13, ne10_padded, iter_ne11, ne12, ne13, stream);
+        }
 
         for (int64_t i3 = 0; i3 < ne13; i3++) {
         for (int64_t i2 = 0; i2 < ne12; i2++) {
-            const block_q8_1_mmq_h * slice_base = src1_q8_1.get()
+            const block_q8_1_mmq_h * slice_base = src1_q8_1_d
                                   + (i3 * ne12 + i2) * iter_ne11 * n_groups;
             const block_q8_1 * xq = reinterpret_cast<const block_q8_1 *>(slice_base);
             float * dst_d = (float *)((char *) dst->data + i3 * dst->nb[3] + i2 * dst->nb[2])

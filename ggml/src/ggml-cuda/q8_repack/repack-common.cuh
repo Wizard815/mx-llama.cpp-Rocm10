@@ -7,6 +7,7 @@
 #include "../vecdotq.cuh"   // get_int_from_table_16, for the MXFP4 nibble expand
 
 #include <cstddef>
+#include <cstdlib>
 
 #define MMQ_RP_Q8_BK 4
 #define MMQ_RP_Q8_TN 2
@@ -618,6 +619,16 @@ const uint8_t * repack_view_get_cached(
 // owning buffer is freed so the allocator cannot hand the same addresses to a
 // different model and hit a stale entry.
 void repack_view_cache_purge(int device, const void * base, size_t size);
+
+// The tiled GEMM (prefill) shares the grouped Q8_1 copy of an activation between the matmuls that read it.
+// GGML_CUDA_REPACK_Q8_1_CACHE_GEMM=0: every GEMM quantizes its own copy again.
+static inline bool repack_q8_1_cache_gemm() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_REPACK_Q8_1_CACHE_GEMM");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled;
+}
 
 // Quantize src1 into Q8_1 rows, reusing the graph-wide activation cache when the
 // same activation was already quantized to this exact layout. One activation
