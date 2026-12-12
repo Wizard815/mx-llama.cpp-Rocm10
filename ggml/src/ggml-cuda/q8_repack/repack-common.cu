@@ -64,10 +64,18 @@ bool ggml_cuda_repack_mul_mat_should_fire(const ggml_tensor * src0) {
 // an MXFP4 sub-block is a single uint4 of nibbles, so that kernel's half-block
 // indexing (2 uint4 per sub-block) has no MXFP4 equivalent. MXFP4 reaches the GEMM
 // for every token count instead, so it must not be offered the fusion.
+// GGML_CUDA_REPACK_KQUANT_DENSE_FUSION=1 also admits Q4_K, Q5_K, Q6_K and IQ4_NL (generic fused mat-vec).
+// Q5_1 has no branch in the fused host, so it stays out.
 bool ggml_cuda_repack_mmv_fusion_supported(const ggml_tensor * src0) {
+    static const bool kquant = [] {
+        const char * env = getenv("GGML_CUDA_REPACK_KQUANT_DENSE_FUSION");
+        return env != nullptr && atoi(env) != 0;
+    }();
     const ggml_tensor * t = src0->view_src != nullptr ? src0->view_src : src0;
-    return (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_MXFP4) &&
-           ggml_cuda_repack_mul_mat_should_fire(src0);
+    const bool type_ok = t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_MXFP4 ||
+        (kquant && (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K ||
+                    t->type == GGML_TYPE_Q6_K || t->type == GGML_TYPE_IQ4_NL));
+    return type_ok && ggml_cuda_repack_mul_mat_should_fire(src0);
 }
 
 // The MoE up/gate fusion has a fused mat-vec for every repacked type, so the expert path admits all of them.
