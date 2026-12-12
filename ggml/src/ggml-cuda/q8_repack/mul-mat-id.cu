@@ -36,11 +36,12 @@ static void repack_tile_stats_dump() {
 }
 
 // Kernel options for the Q8_0 MoE GEMM (mmq_gemm_repacked_impl OPT): bit 0 = skewed
-// LDS weight tile. GGML_RP_Q8_MOE_OPT, run-time override GGML_CUDA_REPACK_MOE_OPT=0/1.
+// LDS weight tile, bit 1 = skip the column groups a partly filled tile does not use.
+// GGML_RP_Q8_MOE_OPT, run-time override GGML_CUDA_REPACK_MOE_OPT=0..3.
 static int repack_moe_opt() {
     static const int opt = [] {
         const char * env = getenv("GGML_CUDA_REPACK_MOE_OPT");
-        return (env != nullptr ? atoi(env) : GGML_RP_Q8_MOE_OPT) & 1;
+        return (env != nullptr ? atoi(env) : GGML_RP_Q8_MOE_OPT) & 3;
     }();
     return opt;
 }
@@ -268,14 +269,26 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
 
     const uint64_t n_groups   = (uint64_t) ne10_padded / (4 * QK8_1);
 
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(),
-        (size_t) n_cols * n_groups * sizeof(block_q8_1_mmq_h));
-    {
-        quantize_mmq_q8_1_cuda(src1->data, GGML_TYPE_F32, nullptr, src1_q8_1.get(),
+    // Expert gate and up read one activation back to back: share its grouped Q8_1 copy.
+    // The rows are flattened to (n_cols, 1, 1) here, so the variant is apart from the dense one.
+    const size_t src1_q8_1_nbytes = (size_t) n_cols * n_groups * sizeof(block_q8_1_mmq_h);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    char * src1_q8_1_d   = nullptr;
+    bool   src1_q8_1_hit = false;
+    if (repack_q8_1_cache_gemm()) {
+        src1_q8_1_d = ggml_cuda_q8_1_cache_acquire(ctx, src1,
+            16 + (int) mmq_get_q8_1_ds_layout(src0->type), ne10_padded, s11, s11 * n_cols, s11 * n_cols,
+            src1_q8_1_nbytes, src1_q8_1_hit);
+    }
+    if (src1_q8_1_d == nullptr) {
+        src1_q8_1_d = src1_q8_1.alloc(src1_q8_1_nbytes);
+    }
+    if (!src1_q8_1_hit) {
+        quantize_mmq_q8_1_cuda(src1->data, GGML_TYPE_F32, nullptr, src1_q8_1_d,
             src0->type, ne10, s11, s11 * n_cols, s11 * n_cols, ne10_padded,
             n_cols, 1, 1, stream);
     }
-    const block_q8_1 * xq = (const block_q8_1 *) src1_q8_1.get();
+    const block_q8_1 * xq = (const block_q8_1 *) src1_q8_1_d;
 
     // The tile token width is baked into repack_tile_off<BN>, so each path gets its
     // own prefix-sum + tile-meta buffers.
@@ -306,10 +319,11 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) n_cols, \
                     ids_src1.get(), ids_dst.get(), expert_bounds.get(), tile_off_q8.get(), tile_meta_q8.get(), \
                     (uint32_t) ne02, expert_stride, dst_s1)
-                if (repack_moe_opt() != 0) {
-                    REPACK_MOE_Q8_LAUNCH(1);
-                } else {
-                    REPACK_MOE_Q8_LAUNCH(0);
+                switch (repack_moe_opt()) {
+                    case 0:  REPACK_MOE_Q8_LAUNCH(0); break;
+                    case 1:  REPACK_MOE_Q8_LAUNCH(1); break;
+                    case 2:  REPACK_MOE_Q8_LAUNCH(2); break;
+                    default: REPACK_MOE_Q8_LAUNCH(3); break;
                 }
 #undef REPACK_MOE_Q8_LAUNCH
                 repack_tile_stats(expert_bounds.get(), ne02, bn_q8, stream);

@@ -34,6 +34,9 @@
 // conflicts 19.7% -> 1.1% of the kernel, MoE up/down -2.5%/-1.7%, prompt +1% on real
 // text, PPL identical (Tiel-Coder-35B-A3B Q8_0, 2x MI50). Run-time override:
 // GGML_CUDA_REPACK_MOE_OPT=0/1.
+// Bit 1 = skip the column groups past the end of the expert's tokens (a tile is CW*TN
+// tokens, an expert with n tokens left uses ceil(n/CW) of the TN groups). Same results.
+// Not measured on MI50, so off by default: GGML_CUDA_REPACK_MOE_OPT=3 turns it on.
 #ifndef GGML_RP_Q8_MOE_OPT
 #define GGML_RP_Q8_MOE_OPT 1
 #endif

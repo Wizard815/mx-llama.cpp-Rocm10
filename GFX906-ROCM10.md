@@ -108,11 +108,12 @@ no rebuild. Defaults are what a plain launch gets.
 | `GGML_CUDA_FEWROW_F32=0/512/1024` | 1 (auto) | few-row F32 mat-vec on GCN: off, or a forced block size |
 | `GGML_GDN_NO_COLTHREAD=1` | off | skip mx's column-thread GDN kernel; the chunked kernel and its gfx906 tuning run instead |
 | `GGML_CUDA_GDN_DECODE_MC=1` | off | GDN decode multi-column layout (measured slower; only reached with `GGML_GDN_NO_COLTHREAD=1`) |
-| `GGML_CUDA_REPACK_MOE_OPT=0/1` | 1 | LDS skew in the repacked Q8_0 MoE GEMM |
+| `GGML_CUDA_REPACK_MOE_OPT=0..3` | 1 | bit mask for the repacked Q8_0 MoE GEMM (prefill): bit 0 = LDS skew; bit 1 = skip the column groups a partly filled expert tile does not use (a tile is 32 tokens in 4 groups of 8; at `-ub 512` with 256 experts an expert gets ~16). Same results. Bit 1 is not measured on MI50, so it is off: try `=3`. `GGML_CUDA_REPACK_TILE_STATS=1` with `GGML_CUDA_DISABLE_GRAPHS=1` prints how full the tiles are |
+| `GGML_CUDA_REPACK_Q8_1_CACHE_GEMM=0` | on | repacked tiled GEMM (prefill, 17+ tokens dense, 9+ tokens MoE): q/k/v and expert gate/up share one quantized copy of their input instead of one quantize pass each; `GGML_CUDA_Q8_1_CACHE=0` turns this off too |
 | `--no-repack` | repack on | plain weight layout, no gfx906 repacked GEMM (the mixa Q5_K MMQ tile only matters then) |
 | `GGML_CUDA_MMQ_GCN_STREAM_K=0` | on | GCN MMQ without stream-k (as before upstream #30022) |
 | `GGML_ENABLE_CUSTOM_AR=0` | on | tensor-split custom P2P AllReduce off |
-| `GGML_TP_AR_BF16_MIN_NE=N` | 0 (off) | AllReduce messages of N+ elements travel as BF16 |
+| `GGML_TP_AR_BF16_MIN_NE=N` | 0 (off) | AllReduce messages of N+ elements travel as BF16 on the P2P broadcast kernel (also with RCCL on) and no longer go to the F32 two-shot kernel, which took every message of 262144+ elements (128 tokens x 2048) before, so prefill never used BF16. `GGML_TP_AR_TWOSHOT=1` still forces two-shot. Try `32768` for prefill |
 | `GGML_SCHED_BARRIER_ALWAYS=1` | off | the scheduler waits before every split again (old behaviour) |
 | `LLAMA_MTP_DEFERRED_PREFILL=0` | on | MTP: build the draft KV per prompt chunk instead of once after prefill |
 | `LLAMA_MTP_NO_KV_ONLY=1` | off | MTP: the prefill replay runs the full draft head |
