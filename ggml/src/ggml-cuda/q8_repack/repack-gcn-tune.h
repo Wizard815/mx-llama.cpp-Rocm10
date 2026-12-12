@@ -34,6 +34,9 @@
 // conflicts 19.7% -> 1.1% of the kernel, MoE up/down -2.5%/-1.7%, prompt +1% on real
 // text, PPL identical (Tiel-Coder-35B-A3B Q8_0, 2x MI50). Run-time override:
 // GGML_CUDA_REPACK_MOE_OPT=0/1.
+// Bit 1 = skip the column groups past the end of the expert's tokens (a tile is CW*TN
+// tokens, an expert with n tokens left uses ceil(n/CW) of the TN groups). Same results.
+// Not measured on MI50, so off by default: GGML_CUDA_REPACK_MOE_OPT=3 turns it on.
 #ifndef GGML_RP_Q8_MOE_OPT
 #define GGML_RP_Q8_MOE_OPT 1
 #endif
@@ -43,6 +46,21 @@
 #endif
 #ifndef GGML_RP_Q8_DENSE_MINB
 #define GGML_RP_Q8_DENSE_MINB 2
+#endif
+// Dense prefill tile of the repacked Q4_K, Q5_K and Q6_K weights (>= 128 tokens), same meaning as the
+// Q8_0 values above. Defaults are the hard-wired values. Their weight decode needs more registers than
+// Q8_0: with LLVM 18 at -O3 the default tile wants 159 / 161 / 228 VGPR against the 128 that MINB 2
+// allows and spills 81 / 88 / 88 per lane; NRL 8 (8 rows per thread) fits in 118..124, MINB 1 gives
+// all 256 at one wave per SIMD. Not measured on MI50; check the spills of the ROCm compiler with
+// -DGGML_HIP_EXPORT_METRICS=ON before a run.
+#ifndef GGML_RP_KQ_DENSE_TN
+#define GGML_RP_KQ_DENSE_TN   MMQ_RP_Q8_TN          // 2
+#endif
+#ifndef GGML_RP_KQ_DENSE_NRL
+#define GGML_RP_KQ_DENSE_NRL  MMQ_RP_Q8_NROW_LANES  // 4
+#endif
+#ifndef GGML_RP_KQ_DENSE_MINB
+#define GGML_RP_KQ_DENSE_MINB 2
 #endif
 #ifndef GGML_RP_Q8_MOE_W32_MINB
 #define GGML_RP_Q8_MOE_W32_MINB 2

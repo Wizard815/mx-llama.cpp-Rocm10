@@ -879,9 +879,12 @@ bool tp_custom_ar_prepare(CustomARContext * ctx,
     if (s_twoshot_min_ne_env >= 0) {
         twoshot_min_ne = s_twoshot_min_ne_env;
     }
+    // BF16 on the wire exists on the broadcast kernel only, so a message that asks for it stays off auto two-shot
+    const int64_t bf16_min_ne = tp_custom_ar_bf16_min_ne();
+    const bool want_bf16 = s_broadcast && bf16_min_ne > 0 && n_elements >= bf16_min_ne && (n_elements % 4) == 0;
     const bool s_twoshot =
         twoshot_eligible &&
-        (s_twoshot_env == 1 || (s_twoshot_env == -1 && n_elements >= twoshot_min_ne));
+        (s_twoshot_env == 1 || (s_twoshot_env == -1 && n_elements >= twoshot_min_ne && !want_bf16));
     if (s_twoshot && s_twoshot_env == -1 && n_elements < twoshot_legacy_min_ne) {
         if (!ctx->logged_small_twoshot) {
             ctx->logged_small_twoshot = true;
@@ -1023,9 +1026,7 @@ bool tp_custom_ar_prepare(CustomARContext * ctx,
     plan->broadcast  = s_broadcast;
     // BF16 wire only on the broadcast path, for messages at or above the threshold
     // (uint2 peer writes need n_elements % 4 == 0 so every rank's slot stays 8-byte aligned).
-    const int64_t bf16_min_ne = tp_custom_ar_bf16_min_ne();
-    plan->wire_bf16  = s_broadcast && !s_twoshot && bf16_min_ne > 0 &&
-                       n_elements >= bf16_min_ne && (n_elements % 4) == 0;
+    plan->wire_bf16  = want_bf16 && !s_twoshot;
     // The allgather region starts at half the staging allocation, above the scatter region of every call the allocation can serve.
     plan->ag_offset  = (int64_t) (ctx->staging_size / sizeof(float) / 2) & ~(int64_t) 3;
     GGML_ASSERT(!s_twoshot || plan->ag_offset >= n_elements);
