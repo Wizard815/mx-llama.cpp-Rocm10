@@ -23,7 +23,7 @@ services:
       # second bind on one of those fails the start outright:
       #   Bind for 0.0.0.0:2222 failed: port is already allocated
       # Use `docker exec -it mx-llamacpp-gui sh` for a shell in here.
-      - "8643:8080"    # llama-swap GUI  ->  http://192.168.20.5:8643/ui
+      - "${MX_BIND:-0.0.0.0}:8643:8080"    # llama-swap GUI  ->  http://192.168.20.5:8643/ui
     environment:
       - HUGGINGFACE_HUB_CACHE=/app/models/HFCache/hub
       - ROCM_PATH=/opt/rocm
