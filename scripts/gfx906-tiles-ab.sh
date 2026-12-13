@@ -38,6 +38,8 @@ SUMMARY="$OUT/summary.md"
 
 TILES_OFF="GGML_CUDA_Q4_TILES=0 GGML_CUDA_Q8_TILES=0 GGML_CUDA_KQUANT_TILES=0 GGML_CUDA_IQ_TILES=0"
 # mode 2 also tiles the test tensors (any non-compute buffer, not only *.weight)
+# Q8_0 tiles are off by default (slower at pp512 than q8_repack); the on run opts in
+TILES_ON="GGML_CUDA_Q4_TILES=1 GGML_CUDA_Q8_TILES=1 GGML_CUDA_KQUANT_TILES=1 GGML_CUDA_IQ_TILES=1"
 TILES_TEST="GGML_CUDA_Q4_TILES=2 GGML_CUDA_Q8_TILES=2 GGML_CUDA_KQUANT_TILES=2 GGML_CUDA_IQ_TILES=2"
 
 if [[ ${SKIP_BUILD:-0} != 1 ]]; then
@@ -78,7 +80,7 @@ for dev in $DEVICES; do
                 if [[ $cfg == off ]]; then
                     env $TILES_OFF "$BIN/llama-bench" -m "$m" -p "$PROMPTS" -n "$GEN" -r "$REPS" $BENCH_ARGS -o md > "$log" 2>"$log.err"
                 else
-                    "$BIN/llama-bench" -m "$m" -p "$PROMPTS" -n "$GEN" -r "$REPS" $BENCH_ARGS -o md > "$log" 2>"$log.err"
+                    env $TILES_ON "$BIN/llama-bench" -m "$m" -p "$PROMPTS" -n "$GEN" -r "$REPS" $BENCH_ARGS -o md > "$log" 2>"$log.err"
                 fi
                 {
                     echo "### $(basename "$m"), tiles $cfg"

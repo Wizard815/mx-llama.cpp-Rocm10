@@ -135,7 +135,7 @@ no rebuild. Defaults are what a plain launch gets.
 | `GGML_CUDA_RMS_NORM_MB=0` | on | RMS norm (and norm x weight) of 1..8 F32 rows with 4096+ columns spread over up to 32 wave64 blocks that meet at a per-stream L2 slot; skipped while concurrent streams run (rayakame v0.8.0, d3487591; the fork port leaves out the q8_1 and residual variants) |
 | `GGML_CUDA_TOPK_MOE_WAVE=0` | on | top-k MoE routing for 512 experts, top-10 (Qwen3.5/Qwen4 MoE) in one wave64 per row on Vega20, no bias or groups (vega fcc5218b..3be5bd77) |
 | `GGML_CUDA_Q4_TILES=0` | on | Q4_0/Q4_1 weights not repacked into 64-row tiles (rayakame v0.8.0 c4f7bdef). `=2` also tiles any non-compute tensor, for test-backend-ops |
-| `GGML_CUDA_Q8_TILES=0` | on | Q8_0 weights not tiled (15dc508f); dense Q8_0 then goes back to the q8_repack buffer type |
+| `GGML_CUDA_Q8_TILES=1` | off | Q8_0 weights tiled (15dc508f). Off by default: on MI50 tiles are 2x faster at pp16 and +8% tg, but 8-11% slower at pp512 than the q8_repack GEMM (KLD on vs off 0.0009, so it is a speed choice). Off = dense Q8_0 uses the q8_repack buffer type |
 | `GGML_CUDA_KQUANT_TILES=0` | on | Q2_K..Q6_K weights not tiled (0bc9be2a); dense Q4_K/Q5_K/Q6_K then go back to the q8_repack buffer type |
 | `GGML_CUDA_IQ_TILES=0` | on | IQ1_S..IQ4_XS weights not tiled (b29a39f1). IQ4_NL is never tiled |
 | `GGML_CUDA_TILE_LDS_MV=0`, `GGML_CUDA_TILE_LDS_MV_MIN=n`, `GGML_CUDA_TILE_SINGLE_PASS=0` | on, 8 (Q8_0: 9), on | tile mat-vec shapes: LDS-staged activations from n columns, one pass for up+gate at 8..16 columns |

@@ -28,7 +28,7 @@ static int q8_tiles_env_int(const char * name, const int def) {
 }
 
 static int q8_tiles_mode() {
-    static const int mode = q8_tiles_env_int("GGML_CUDA_Q8_TILES", 1);
+    static const int mode = q8_tiles_env_int("GGML_CUDA_Q8_TILES", 0);
     return mode;
 }
 
