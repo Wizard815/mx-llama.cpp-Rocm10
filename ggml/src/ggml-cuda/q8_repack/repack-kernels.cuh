@@ -519,7 +519,8 @@ static __global__ void __launch_bounds__(NWAVES * 64) mul_mat_vec_rp(
 }
 
 // OPT (bit mask, 0 = the original kernel): bit 0 skews the LDS weight tile per row
-// group, see sW_lo below.
+// group, see sW_lo below. Bit 1 (ids only, TN > 1) skips the column groups past the
+// end of the expert's tokens, see tn_act below.
 template <ggml_type WT, bool HAS_IDS, int CW, int TN_, int NRL, int OPT = 0>
 static __device__ void mmq_gemm_repacked_impl(
         const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
@@ -590,6 +591,14 @@ static __device__ void mmq_gemm_repacked_impl(
 
     constexpr int NROW = MMQ_RP_Q8_BM / NRL;
     float acc[NROW][TN_] = {};
+
+    // A thread owns columns tx + n*CW. Group n has no token when a_base + n*CW >= a_end,
+    // the epilogue never writes it. The value is the same for the whole block.
+    constexpr bool COL_SKIP = HAS_IDS && TN_ > 1 && (OPT & 2) != 0;
+    [[maybe_unused]] int tn_act = TN_;
+    if constexpr (COL_SKIP) {
+        tn_act = a_end > a_base ? min((int) TN_, (int) ((a_end - a_base + CW - 1) / CW)) : 0;
+    }
 
     // Row scales come from LDS SPF at a time: a uint4 of SPW slots, or a narrower
     // fetch when a thread owns fewer rows (a uint4 would run into the next thread's
@@ -788,6 +797,11 @@ static __device__ void mmq_gemm_repacked_impl(
         int   xq32[TN_][8];
 #pragma unroll
         for (int n = 0; n < TN_; n++) {
+            if constexpr (COL_SKIP) {
+                if (n >= tn_act) {
+                    break;
+                }
+            }
             // swizzle the whole column: for CW < 32 a thread's columns span swizzle groups
             const int xcol = sX_swizzle<CW>(tx + n * CW);
             const uint4 q0 = sXq[xcol].q[kk][0];
@@ -836,6 +850,11 @@ static __device__ void mmq_gemm_repacked_impl(
 
 #pragma unroll
                 for (int n = 0; n < TN_; n++) {
+                    if constexpr (COL_SKIP) {
+                        if (n >= tn_act) {
+                            break;
+                        }
+                    }
                     if constexpr (WT == GGML_TYPE_MXFP4 || rp_traits<WT>::split_scales) {
                         // Stock MXFP4 uses MMQ_DP4A_TXS_Q8_1, i.e. it applies the
                         // scale per 16-value HALF block, while Q8_0 uses TXS_Q8_0
