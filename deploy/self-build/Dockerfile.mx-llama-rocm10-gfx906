@@ -89,6 +89,7 @@ RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
         -DGGML_HIP=ON \
         -DGGML_HIP_GRAPHS=ON \
         -DGGML_HIP_RCCL=ON \
+        -DGGML_RPC=ON \
         -DLLAMA_OPENSSL=ON \
         -DAMDGPU_TARGETS="${AMDGPU_TARGETS}" \
         -DCMAKE_BUILD_TYPE=Release \
@@ -100,7 +101,7 @@ RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
     && cmake --build build --config Release -j"$(nproc)" \
     && mkdir -p /out/bin /out/lib \
     && cp build/bin/llama-server build/bin/llama-cli build/bin/llama-bench \
-          build/bin/llama-quantize build/bin/llama-gguf /out/bin/ \
+          build/bin/llama-quantize build/bin/llama-gguf build/bin/ggml-rpc-server /out/bin/ \
     && find build -name "*.so*" -exec cp -P {} /out/lib/ \;
 
 # A CPU-only server is the standard silent failure when the target or the ROCm
