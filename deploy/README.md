@@ -21,6 +21,18 @@ one of them into a given directory, not two.
 the container's pty, and `docker logs` reads only PID 1's stdout/stderr. The
 wrapper tees to a log file and to `/proc/1/fd/1`.
 
+## Who can reach the ports
+
+Every compose here publishes its ports on `${MX_BIND:-0.0.0.0}`. sshd takes
+keys only (`PermitRootLogin prohibit-password`), but `llama-server` on
+8000-8002 and the llama-swap GUI on 8643 have no key, so anyone on the network
+can use or unload models. Set `MX_BIND` in `.env` to `127.0.0.1` or to the server's LAN
+address, then `docker compose up -d`. Check first that Argos is set to
+`mx-llamacpp-ssh:22` (ai_net) and not `<server IP>:2222`, or it loses the box.
+When something on another PC uses
+`ssh -p 2222` or port 8000, keep it reachable from there: the LAN address, not
+`127.0.0.1`. A `llama-server` started by hand can also take `--api-key <key>`.
+
 ## Deploying `mx-llamacpp-logs-only`
 
 ```bash
