@@ -413,7 +413,7 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
                     nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, (uint32_t) ne01);
                 break;
             case GGML_TYPE_Q6_K:
-                mmq_gemm_repacked<false, GGML_RP_KQ_DENSE_TN, GGML_RP_KQ_DENSE_NRL, GGML_TYPE_Q6_K, GGML_RP_KQ_DENSE_MINB><<<grid_kq, dim3(64, GGML_RP_KQ_DENSE_NRL), 0, stream>>>(
+                mmq_gemm_repacked<false, GGML_RP_KQ_DENSE_TN, GGML_RP_Q6K_DENSE_NRL, GGML_TYPE_Q6_K, GGML_RP_KQ_DENSE_MINB><<<grid_kq, dim3(64, GGML_RP_Q6K_DENSE_NRL), 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, (uint32_t) ne11,
                     nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, (uint32_t) ne01);
                 break;
