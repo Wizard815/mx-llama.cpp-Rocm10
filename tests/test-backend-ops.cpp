@@ -15586,6 +15586,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 16, 10, 256, {1, 1}, {1, 1}));
     }
 
+    // gfx906 64-row tiled weights (GGML_CUDA_*_TILES=2 tiles these test tensors): the mat-vec (1..16), mid GEMM
+    // (17..96, Q8_0 112) and 64x128 GEMM paths at model shapes (Gemma 3 12B, Qwen 27B), with a partial last column tile
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+        for (int n : {1, 7, 8, 16, 17, 64, 96, 113, 200}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2048, n, 3840, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 3840, 512, 15360, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 5120, 512, 5120, {1, 1}, {1, 1}));
+    }
+
     // Tile-aligned shapes for NVFP4 and IQ2_XXS across GEMV (n=1, 2) and HMX (n=16, 64) paths
     for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_IQ2_XXS}) {
         for (int n : {1, 2, 16, 64}) {
