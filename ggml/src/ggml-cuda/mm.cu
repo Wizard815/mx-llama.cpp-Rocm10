@@ -548,6 +548,14 @@ char * ggml_cuda_q8_1_cache_acquire(
         return nullptr;
     }
 
+#if defined(GGML_USE_VMM)
+    // The VMM pool frees in LIFO order only, and cache entries outlive the matmul that made them and are evicted
+    // oldest first (ggml_cuda_pool_vmm::free asserted on a Tesla P4). Only the legacy pool, which ROCm uses, may hold them.
+    if (ggml_cuda_info().devices[ctx.device].vmm) {
+        return nullptr;
+    }
+#endif // defined(GGML_USE_VMM)
+
     // Key the entry on the tensor under pure VIEW/RESHAPE nodes, so a reshaped consumer of the same
     // activation (e.g. the qwen4exp hyper-connection streams) shares its quantized copy. The data
     // pointer, shape and strides are still compared below. GGML_CUDA_Q8_CACHE_VIEW=0 keys on src1 itself.
