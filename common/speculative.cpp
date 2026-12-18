@@ -3962,10 +3962,22 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.embedding    = false;
     result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
 
+    // An MTP draft (e.g. the Gemma 4 assistant) has no K/V projections of its own: it reads the target's KV cache.
+    // Under -sm tensor that cache is split across the target's devices, so a draft pinned to one device would feed
+    // split K/V into its attention (ggml-backend-meta asserts on it). Keep such a draft on the target's devices.
+    const bool spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                    COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool keep_tgt_devices = spec_mtp && params.split_mode == LLAMA_SPLIT_MODE_TENSOR;
+
     if (has_draft) {
         // default to global devices value
         if (!params_spec.devices.empty()) {
-            result.devices           = params_spec.devices;
+            if (keep_tgt_devices) {
+                LOG_WRN("%s: --device-draft is ignored with --spec-type draft-mtp and --split-mode tensor: "
+                        "the MTP draft reads the target's KV cache, which is split across the target's devices\n", __func__);
+            } else {
+                result.devices       = params_spec.devices;
+            }
         }
         result.model                 = params_spec.mparams;
         result.n_gpu_layers          = params_spec.n_gpu_layers;
@@ -3978,7 +3990,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
         // (the device list is null-terminated, so a single device means size 2)
         const size_t n_devs = std::count_if(params_spec.devices.begin(), params_spec.devices.end(),
                 [](ggml_backend_dev_t d) { return d != nullptr; });
-        if (n_devs == 1) {
+        if (n_devs == 1 && !keep_tgt_devices) {
             result.split_mode = LLAMA_SPLIT_MODE_LAYER;
         }
 
