@@ -3,7 +3,7 @@
 #include "common-reduce.cuh"
 #include "common-math.cuh"
 #include "lightning-indexer.cuh"
-#include "fattn-vec-quant.cuh"
+#include "fattn-common.cuh" // fork keeps the vec dot helpers in fattn-common.cuh (upstream: fattn-vec-quant.cuh)
 #include "convert.cuh"
 #include "mma.cuh"
 

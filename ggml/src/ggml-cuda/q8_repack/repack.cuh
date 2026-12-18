@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../common.cuh"
+#include "../mm.cuh" // ggml_cuda_mm_fusion_args_host (upstream moved it out of common.cuh)
 
 #if defined(GGML_USE_MUSA)
 

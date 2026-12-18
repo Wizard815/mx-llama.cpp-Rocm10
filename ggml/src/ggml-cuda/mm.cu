@@ -18,6 +18,7 @@
 #include "turbo-quant.cuh"
 
 #include <algorithm>
+#include <cinttypes>
 #include <memory>
 
 #include <cctype>

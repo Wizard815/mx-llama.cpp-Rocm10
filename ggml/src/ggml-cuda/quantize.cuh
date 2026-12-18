@@ -32,6 +32,9 @@ void quantize_mmq_q8_1_cuda(
 static constexpr int MMQ_FEW_NCOLS     = 8; // src1 columns per column group
 static constexpr int MMQ_FEW_Q8_1_INT4 = 4*WARP_SIZE + 4*4; // int4 per 256 values and column group
 
+// the q8_1 ds layout the MMQ kernel of type_x reads (fork: also the q8_1 cache variant key in mmq.cu)
+mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(ggml_type type_x);
+
 // nvfp4_order: the value order of block_nvfp4 within 16 values, see quantize_mmq_few_q8_1.
 void quantize_mmq_few_q8_1_cuda(
         const void * x, ggml_type type_src1, void * vy, mmq_q8_1_ds_layout ds_layout, bool nvfp4_order, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
