@@ -557,7 +557,7 @@ static __device__ __forceinline__ void flash_attn_tile_pf_copy(
     constexpr int nj       = (J/2) / cpy_ne;
     constexpr int stride_j = nj < warp_size ? nj : warp_size;
     constexpr int stride_i = warp_size / stride_j;
-    static_assert(cpy_nb == 16, "bad cpy_nb");
+    static_assert(cpy_nb == 16 || I < 0, "bad cpy_nb"); // depends on I so that nvcc only checks it where the prefetch is instantiated (HIP)
     static_assert(nj % stride_j == 0 && warp_size % stride_j == 0, "bad J");
     static_assert(I % (nwarps*stride_i) == 0, "bad I");
 
