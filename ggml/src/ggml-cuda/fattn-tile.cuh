@@ -1363,7 +1363,13 @@ static void launch_fattn_tile_cols(ggml_backend_cuda_context & ctx, ggml_tensor 
     if constexpr (ncols2 == 2 && !use_logit_softcap) {
         // The gfx906 rows were measured with 2 heads per block only (Qwen3.8, GQA 6).
         constexpr bool has_gfx906   = ggml_cuda_fattn_tile_get_config_gfx906(DKQ, DV, cols_per_block) != 0;
+        // The K/V prefetch is only launched on GCN (below), and its 16-byte copies do not build for CUDA
+        // archs before Volta (8-byte max copy), so CUDA does not compile it at all.
+#if defined(GGML_USE_HIP)
         constexpr bool has_prefetch = DKQ == 256 && DV == 256;
+#else
+        constexpr bool has_prefetch = false;
+#endif // defined(GGML_USE_HIP)
         static const bool gfx906_env = [] {
             const char * env = getenv("GGML_FA_TILE_GFX906");
             return env != nullptr && atoi(env) != 0;
