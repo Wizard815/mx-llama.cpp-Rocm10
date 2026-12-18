@@ -296,26 +296,22 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         }
     }
 
-    // get extra buffer types of the CPU
-    // TODO: a more general solution for non-CPU extra buft should be implemented in the future
-    //       ref: https://github.com/ggml-org/llama.cpp/pull/12593#pullrequestreview-2718659948
+    // get the extra buffer types (i.e. bufts for repacking) of every device, not only the CPU:
+    // a GPU backend can repack weights too (e.g. ROCm0_Repacked), and a LoRA tensor placed in such a
+    // buffer gets handed to the repack path, which does not know F16/F32 adapter tensors and crashes
     std::vector<ggml_backend_buffer_type_t> buft_extra;
-    {
-        auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-        if (!cpu_dev) {
-            throw std::runtime_error(format("%s: no CPU backend found", __func__));
-        }
-        auto * cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
-
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * dev = ggml_backend_dev_get(i);
+        auto * reg = ggml_backend_dev_backend_reg(dev);
         auto ggml_backend_dev_get_extra_bufts_fn = (ggml_backend_dev_get_extra_bufts_t)
-            ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_dev_get_extra_bufts");
-
-        if (ggml_backend_dev_get_extra_bufts_fn) {
-            ggml_backend_buffer_type_t * extra_bufts = ggml_backend_dev_get_extra_bufts_fn(cpu_dev);
-            while (extra_bufts && *extra_bufts) {
-                buft_extra.emplace_back(*extra_bufts);
-                ++extra_bufts;
-            }
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
+        if (!ggml_backend_dev_get_extra_bufts_fn) {
+            continue;
+        }
+        ggml_backend_buffer_type_t * extra_bufts = ggml_backend_dev_get_extra_bufts_fn(dev);
+        while (extra_bufts && *extra_bufts) {
+            buft_extra.emplace_back(*extra_bufts);
+            ++extra_bufts;
         }
     }
 
@@ -342,17 +338,20 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
 
         auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);
 
-        // do not load loras to extra buffer types (i.e. bufts for repacking) -> use the CPU in that case
+        // do not load loras to extra buffer types (i.e. bufts for repacking) -> use the same device's
+        // plain buffer type instead (the GPU stays the GPU; a CPU repack buft falls back to the CPU as before)
         for (auto & ex : buft_extra) {
             if (ex == buft) {
-                LLAMA_LOG_WARN("%s: lora for '%s' cannot use buft '%s', fallback to CPU\n", __func__, model_tensor->name, ggml_backend_buft_name(buft));
-
-                auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-                if (!cpu_dev) {
-                    throw std::runtime_error(format("%s: no CPU backend found", __func__));
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+                if (!dev) {
+                    dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
                 }
-                buft = ggml_backend_dev_buffer_type(cpu_dev);
-
+                if (!dev) {
+                    throw std::runtime_error(format("%s: no device for buft '%s'", __func__, ggml_backend_buft_name(buft)));
+                }
+                LLAMA_LOG_DEBUG("%s: lora for '%s' cannot use buft '%s', using '%s'\n", __func__, model_tensor->name,
+                    ggml_backend_buft_name(buft), ggml_backend_buft_name(ggml_backend_dev_buffer_type(dev)));
+                buft = ggml_backend_dev_buffer_type(dev);
                 break;
             }
         }
