@@ -4075,14 +4075,15 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    if (ggml_backend_buft_is_cuda_repack(buf->buft)) {
+    if (ggml_backend_buft_is_cuda_repack(buf->buft) && ggml_cuda_repack_tensor_supported(tensor)) {
         // Chunked canonical bytes stage into device scratch; the repack kernel
         // fires on the same stream once the tensor is complete.
         ggml_cuda_repack_set_tensor_async(cuda_ctx->device, cuda_ctx->stream(), tensor, data, offset, size);
         return;
     }
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    // a tensor the repack buffer does not repack (F32/F16, views) is stored canonical, like the sync set_tensor does
+    GGML_ASSERT((buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) || ggml_backend_buft_is_cuda_repack(buf->buft)) && "unsupported buffer type");
 
     ggml_cuda_upload_wait(cuda_ctx->device, cuda_ctx->stream());
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
