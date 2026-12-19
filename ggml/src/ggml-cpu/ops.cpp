@@ -9022,7 +9022,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     ggml_type         const k_vec_dot_type = ggml_get_type_traits_cpu(k->type)->vec_dot_type;
     ggml_from_float_t const q_to_vec_dot   = ggml_get_type_traits_cpu(k_vec_dot_type)->from_float;
     ggml_vec_dot_t    const kq_vec_dot     = ggml_get_type_traits_cpu(k->type)->vec_dot;
-    ggml_to_float_t   const v_to_float     = ggml_get_type_traits(v->type)->to_float;
+    ggml_to_float_t   const v_to_float     = ggml_cpu_fattn_to_float(v->type);
 
     GGML_ASSERT((                            q_to_vec_dot) && "fattn: unsupported K-type");
     GGML_ASSERT((v->type == GGML_TYPE_F32 || v_to_float  ) && "fattn: unsupported V-type");
@@ -9218,8 +9218,8 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
     const ggml_type k_type = k->type;
     const ggml_type v_type = v->type;
-    ggml_to_float_t const k_to_float = ggml_get_type_traits(k_type)->to_float;
-    ggml_to_float_t const v_to_float = ggml_get_type_traits(v_type)->to_float;
+    ggml_to_float_t const k_to_float = ggml_cpu_fattn_to_float(k_type);
+    ggml_to_float_t const v_to_float = ggml_cpu_fattn_to_float(v_type);
 
 
     // broadcast factors
