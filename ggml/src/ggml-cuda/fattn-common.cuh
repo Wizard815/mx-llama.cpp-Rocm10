@@ -935,6 +935,8 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo4_0(
     float cn[8];
     float qjl_norm = 0.0f;
 
+    // Q_v holds the f16/turbo layout: half2 where V_DOT2 is available (HIP), float2 otherwise.
+
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads*cpy_ne) {
         const int base_f2 = k_KQ_0 + (threadIdx.x % nthreads) * cpy_ne;
@@ -964,7 +966,11 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo4_0(
             const uint8_t idx1 = (packed >> ((lj + 1) * 3)) & 0x7;
             const float k0 = cn[idx0] + ((signs >> lj) & 1 ? qjl_norm : -qjl_norm);
             const float k1 = cn[idx1] + ((signs >> (lj + 1)) & 1 ? qjl_norm : -qjl_norm);
+#ifdef V_DOT2_F32_F16_AVAILABLE
+            const float2 qf = __half22float2(((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
+#else
             const float2 qf = ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
+#endif // V_DOT2_F32_F16_AVAILABLE
             sum += k0 * qf.x + k1 * qf.y;
         }
     }
