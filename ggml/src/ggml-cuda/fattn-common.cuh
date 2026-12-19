@@ -725,7 +725,8 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo3_0(
 
         const uint8_t qs_lo = K_turbo[ib].qs[j_start >> 2];
         const uint8_t qs_hi = K_turbo[ib].qs[(j_start >> 2) + 1];
-        const uint8_t signs = K_turbo[ib].signs[j_start >> 3];
+        // j_start is a multiple of 2*cpy_ne: 8 on HIP and Volta+, but 4 on Pascal (cpy_nb 8), so shift to it
+        const uint8_t signs = K_turbo[ib].signs[j_start >> 3] >> (j_start & 7);
 
 #pragma unroll
         for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
@@ -955,9 +956,12 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo4_0(
             prev_ib = ib;
         }
 
+        // j_start is a multiple of 2*cpy_ne: 8 on HIP and Volta+, but 4 on Pascal (cpy_nb 8), where the
+        // 3-bit indices start mid-byte; 4 elements need at most 12 + 4 bits of the 32 read
         uint32_t packed;
         memcpy(&packed, K_t4[ib].qs + j_start * 3 / 8, sizeof(uint32_t));
-        const uint8_t signs = K_t4[ib].signs[j_start / 8];
+        packed >>= (j_start * 3) % 8;
+        const uint8_t signs = K_t4[ib].signs[j_start / 8] >> (j_start % 8);
 
 #pragma unroll
         for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
