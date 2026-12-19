@@ -1731,6 +1731,30 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             }
         }
     }
+    // TurboQuant turbo2/turbo3/turbo4 KV caches through the native vec kernels (the pairs with a vec
+    // instance) and the f16 conversion (the others). The CPU reads the raw, still rotated values.
+    {
+        struct turbo_fa_case { ggml_type K, V; std::initializer_list<int> hs; };
+        const turbo_fa_case turbo_fa_cases[] = {
+            { GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0, { 64, 128, 256 } },
+            { GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0, { 64, 128, 256, 512 } },
+            { GGML_TYPE_TURBO3_0, GGML_TYPE_F16,      { 128, 256, 512 } },
+            { GGML_TYPE_TURBO3_0, GGML_TYPE_Q8_0,     { 128, 256 } },
+            { GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0, { 128, 256 } },
+            { GGML_TYPE_TURBO4_0, GGML_TYPE_Q8_0,     { 128 } },
+            { GGML_TYPE_F16,      GGML_TYPE_TURBO4_0, { 128 } },
+        };
+        for (const turbo_fa_case & c : turbo_fa_cases) {
+            for (int hs : c.hs) {
+                for (int nr2 : { 1, 4 }) {
+                    for (int nb : { 1, 3, 32 }) {
+                        test_cases.emplace_back(new test_flash_attn_ext(
+                            hs, hs, 4, {nr2, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, c.K, c.V));
+                    }
+                }
+            }
+        }
+    }
     for (int direction : { 0, 1 }) {
         test_cases.emplace_back(new test_turbo_wht({ 128, 4, 8, 1 }, direction));
         test_cases.emplace_back(new test_turbo_wht({ 256, 3, 5, 2 }, direction));
