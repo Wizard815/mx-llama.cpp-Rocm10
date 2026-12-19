@@ -233,6 +233,69 @@ static void ggml_vec_dot_turbo56_f32(enum ggml_type type, int n, float * GGML_RE
     *s = (float) sum;
 }
 
+// TurboQuant turbo4: the raw cache values, as the GPU FlashAttention and convert kernels read them:
+// (centroid + sign * QJL scale) * norm. The global to_float also undoes the rotation and the QJL projection.
+static void ggml_cpu_turbo4_0_to_float_raw(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k) {
+    static const float C[8] = {
+        -0.190685f, -0.117832f, -0.065717f, -0.021460f,
+         0.021460f,  0.065717f,  0.117832f,  0.190685f
+    };
+    GGML_ASSERT(k % QK_TURBO4 == 0);
+    const block_turbo4_0 * x = (const block_turbo4_0 *) vx;
+    for (int64_t ib = 0; ib < k / QK_TURBO4; ++ib) {
+        const float norm      = GGML_CPU_FP16_TO_FP32(x[ib].norm);
+        const float qjl_scale = 1.2533141f / 128.0f * GGML_CPU_FP16_TO_FP32(x[ib].rnorm);
+        for (int j = 0; j < QK_TURBO4; ++j) {
+            const int bit_offset = j * 3, byte_idx = bit_offset / 8, bit_pos = bit_offset % 8;
+            uint16_t raw = x[ib].qs[byte_idx];
+            if (byte_idx + 1 < QK_TURBO4 * 3 / 8) {
+                raw |= (uint16_t) x[ib].qs[byte_idx + 1] << 8;
+            }
+            const float s = (x[ib].signs[j / 8] >> (j % 8)) & 1 ? 1.0f : -1.0f;
+            y[ib*QK_TURBO4 + j] = (C[(raw >> bit_pos) & 0x7] + s * qjl_scale) * norm;
+        }
+    }
+}
+
+ggml_to_float_t ggml_cpu_fattn_to_float(enum ggml_type type) {
+    return type == GGML_TYPE_TURBO4_0 ? (ggml_to_float_t) ggml_cpu_turbo4_0_to_float_raw : ggml_get_type_traits(type)->to_float;
+}
+
+static void ggml_vec_dot_turbo234_0_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx,
+                                        const void * GGML_RESTRICT vy, size_t by, int nrc, enum ggml_type type) {
+    GGML_ASSERT(nrc == 1);
+    GGML_UNUSED(bs); GGML_UNUSED(bx); GGML_UNUSED(by);
+    const ggml_to_float_t to_float = ggml_cpu_fattn_to_float(type);
+    const int64_t blck = ggml_blck_size(type);
+    const size_t  tsz  = ggml_type_size(type);
+    GGML_ASSERT(n % blck == 0 && blck <= 128);
+    const float * y = (const float *) vy;
+    float tmp[128];
+    ggml_float sum = 0.0;
+    for (int64_t ib = 0; ib < n / blck; ++ib) {
+        to_float((const char *) vx + ib*tsz, tmp, blck);
+        for (int64_t j = 0; j < blck; ++j) {
+            sum += (ggml_float) tmp[j] * (ggml_float) y[ib*blck + j];
+        }
+    }
+    *s = (float) sum;
+}
+
+static void ggml_vec_dot_turbo2_0_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx,
+                                      const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    ggml_vec_dot_turbo234_0_f32(n, s, bs, vx, bx, vy, by, nrc, GGML_TYPE_TURBO2_0);
+}
+
+static void ggml_vec_dot_turbo3_0_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx,
+                                      const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    ggml_vec_dot_turbo234_0_f32(n, s, bs, vx, bx, vy, by, nrc, GGML_TYPE_TURBO3_0);
+}
+
+static void ggml_vec_dot_turbo4_0_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx,
+                                      const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    ggml_vec_dot_turbo234_0_f32(n, s, bs, vx, bx, vy, by, nrc, GGML_TYPE_TURBO4_0);
+}
+
 static void ggml_vec_dot_turbo5_0_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx,
                                       const void * GGML_RESTRICT vy, size_t by, int nrc) {
     GGML_ASSERT(nrc == 1);
@@ -264,6 +327,22 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q1_0,
         .vec_dot                  = ggml_vec_dot_q1_0_q8_0,
         .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    // CPU FlashAttention reference only: K and V stay in the WHT-rotated domain, like the GPU kernels read them
+    [GGML_TYPE_TURBO2_0] = {
+        .vec_dot                  = ggml_vec_dot_turbo2_0_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_TURBO3_0] = {
+        .vec_dot                  = ggml_vec_dot_turbo3_0_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_TURBO4_0] = {
+        .vec_dot                  = ggml_vec_dot_turbo4_0_f32,
+        .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
     // no from_float: the cache is written WHT-rotated by the GPU SET_ROWS kernels only

@@ -153,7 +153,7 @@ static __global__ void flash_attn_ext_vec(
 
     constexpr vec_dot_KQ_t vec_dot_KQ = get_vec_dot_KQ<type_K, D, nthreads_KQ>();
     constexpr bool Q_q8_1 = type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16 && type_K != GGML_TYPE_F8_E4M3 &&
-                           type_K != GGML_TYPE_TURBO2_0 && type_K != GGML_TYPE_TURBO3_0 &&
+                           type_K != GGML_TYPE_TURBO2_0 && type_K != GGML_TYPE_TURBO3_0 && type_K != GGML_TYPE_TURBO4_0 &&
                            type_K != GGML_TYPE_TURBO5_0 && type_K != GGML_TYPE_TURBO6_0;
 #ifdef V_DOT2_F32_F16_AVAILABLE
     constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, half,  V_rows_per_thread>();

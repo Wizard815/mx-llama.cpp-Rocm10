@@ -190,12 +190,10 @@ static __global__ void dequantize_block_turbo3_0_nc_kernel(
     const int64_t i01 = (i / ne00) % ne01;
     const int64_t i00 = i % ne00;
 
-    const int64_t src_offset = i01*s01 + i02*s02 + i03*s03;
-    const char * src = (const char *)vx + src_offset;
-
+    // s01/s02/s03 are strides in blocks (nb / type_size), as launch_fattn passes them
     const int64_t blk_idx = i00 / QK_TURBO3;
     const int     elem    = (int)(i00 % QK_TURBO3);
-    const block_turbo3_0 * x = (const block_turbo3_0 *)src + blk_idx;
+    const block_turbo3_0 * x = (const block_turbo3_0 *)vx + i01*s01 + i02*s02 + i03*s03 + blk_idx;
 
     const float norm = __half2float(x->norm);
     uint8_t low2 = (x->qs[elem >> 2] >> ((elem & 3) << 1)) & 0x3;
@@ -304,12 +302,10 @@ static __global__ void dequantize_block_turbo2_0_nc_kernel(
     const int64_t i01 = (i / ne00) % ne01;
     const int64_t i00 = i % ne00;
 
-    const int64_t src_offset = i01*s01 + i02*s02 + i03*s03;
-    const char * src = (const char *)vx + src_offset;
-
+    // s01/s02/s03 are strides in blocks (nb / type_size), as launch_fattn passes them
     const int64_t blk_idx = i00 / QK_TURBO2;
     const int     elem    = (int)(i00 % QK_TURBO2);
-    const block_turbo2_0 * x = (const block_turbo2_0 *)src + blk_idx;
+    const block_turbo2_0 * x = (const block_turbo2_0 *)vx + i01*s01 + i02*s02 + i03*s03 + blk_idx;
 
     const float norm = __half2float(x->norm);
     uint8_t idx = (x->qs[elem >> 2] >> ((elem & 3) << 1)) & 0x3;
@@ -369,10 +365,10 @@ static __global__ void dequantize_block_turbo4_0_nc_kernel(
     const int64_t i01 = (i / ne00) % ne01;
     const int64_t i00 = i % ne00;
 
-    const char * src = (const char *)vx + i01*s01 + i02*s02 + i03*s03;
+    // s01/s02/s03 are strides in blocks (nb / type_size), as launch_fattn passes them
     const int64_t blk_idx = i00 / QK_TURBO4;
     const int     elem    = (int)(i00 % QK_TURBO4);
-    const block_turbo4_0 * x = (const block_turbo4_0 *)src + blk_idx;
+    const block_turbo4_0 * x = (const block_turbo4_0 *)vx + i01*s01 + i02*s02 + i03*s03 + blk_idx;
 
     const float norm = __half2float(x->norm);
     const float rnorm = __half2float(x->rnorm);

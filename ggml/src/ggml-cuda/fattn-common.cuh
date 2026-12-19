@@ -725,7 +725,8 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo3_0(
 
         const uint8_t qs_lo = K_turbo[ib].qs[j_start >> 2];
         const uint8_t qs_hi = K_turbo[ib].qs[(j_start >> 2) + 1];
-        const uint8_t signs = K_turbo[ib].signs[j_start >> 3];
+        // j_start is a multiple of 2*cpy_ne: 8 on HIP and Volta+, but 4 on Pascal (cpy_nb 8), so shift to it
+        const uint8_t signs = K_turbo[ib].signs[j_start >> 3] >> (j_start & 7);
 
 #pragma unroll
         for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
@@ -935,6 +936,8 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo4_0(
     float cn[8];
     float qjl_norm = 0.0f;
 
+    // Q_v holds the f16/turbo layout: half2 where V_DOT2 is available (HIP), float2 otherwise.
+
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads*cpy_ne) {
         const int base_f2 = k_KQ_0 + (threadIdx.x % nthreads) * cpy_ne;
@@ -953,9 +956,12 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo4_0(
             prev_ib = ib;
         }
 
+        // j_start is a multiple of 2*cpy_ne: 8 on HIP and Volta+, but 4 on Pascal (cpy_nb 8), where the
+        // 3-bit indices start mid-byte; 4 elements need at most 12 + 4 bits of the 32 read
         uint32_t packed;
         memcpy(&packed, K_t4[ib].qs + j_start * 3 / 8, sizeof(uint32_t));
-        const uint8_t signs = K_t4[ib].signs[j_start / 8];
+        packed >>= (j_start * 3) % 8;
+        const uint8_t signs = K_t4[ib].signs[j_start / 8] >> (j_start % 8);
 
 #pragma unroll
         for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
@@ -964,7 +970,11 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo4_0(
             const uint8_t idx1 = (packed >> ((lj + 1) * 3)) & 0x7;
             const float k0 = cn[idx0] + ((signs >> lj) & 1 ? qjl_norm : -qjl_norm);
             const float k1 = cn[idx1] + ((signs >> (lj + 1)) & 1 ? qjl_norm : -qjl_norm);
+#ifdef V_DOT2_F32_F16_AVAILABLE
+            const float2 qf = __half22float2(((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
+#else
             const float2 qf = ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
+#endif // V_DOT2_F32_F16_AVAILABLE
             sum += k0 * qf.x + k1 * qf.y;
         }
     }
