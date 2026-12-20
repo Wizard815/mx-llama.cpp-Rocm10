@@ -614,6 +614,24 @@ class XLMRobertaModel(BertModel):
 class JinaBertV2Model(BertModel):
     model_arch = gguf.MODEL_ARCH.JINA_BERT_V2
 
+    # Local fix: jina-reranker-v1-tiny scores CLS -> pooler.dense -> tanh -> classifier.
+    # Upstream drops pooler.dense and uses classifier as the dense layer (tanh after it).
+    @classmethod
+    def filter_tensors(cls, item):
+        name, gen = item
+        name = name.replace("pooler.dense", "classifier.dense")
+        return super().filter_tensors((name, gen))
+
+    def set_gguf_parameters(self):
+        if "bert.pooler.dense.weight" in self.model_tensors or "pooler.dense.weight" in self.model_tensors or "classifier.dense.weight" in self.model_tensors:
+            self.hparams.setdefault("classifier_activation", "tanh")
+        super().set_gguf_parameters()
+
+    def modify_tensors(self, data_torch, name, bid):
+        if name in ("classifier.weight", "classifier.bias"):
+            name = name.replace("classifier.", "classifier.out_proj.")
+        yield from super().modify_tensors(data_torch, name, bid)
+
     def set_vocab(self):
         tokenizer_class = 'BertTokenizer'
         with open(self.dir_model / "tokenizer_config.json", "r", encoding="utf-8") as f:

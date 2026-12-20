@@ -20,8 +20,13 @@ void llama_model_jina_bert_v2::load_arch_tensors(llama_model_loader & ml) {
     tok_norm   = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), {n_embd}, 0); // LayerNorm
     tok_norm_b = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "bias",   0), {n_embd}, 0); // LayerNorm bias
 
-    cls   = create_tensor(tn(LLM_TENSOR_CLS, "weight"), {n_embd, 1}, TENSOR_NOT_REQUIRED);
-    cls_b = create_tensor(tn(LLM_TENSOR_CLS, "bias"),   {1},         TENSOR_NOT_REQUIRED);
+    // jina-reranker-v1-tiny: pooler.dense (+tanh) is cls and the classifier is cls.output.
+    // Older GGUFs have only cls, as {n_embd, 1}: the classifier without the pooler.
+    cls_out   = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), {n_embd, 1}, TENSOR_NOT_REQUIRED);
+    cls_out_b = create_tensor(tn(LLM_TENSOR_CLS_OUT, "bias"),   {1},         TENSOR_NOT_REQUIRED);
+    const int64_t n_cls = cls_out ? n_embd : 1;
+    cls   = create_tensor(tn(LLM_TENSOR_CLS, "weight"), {n_embd, n_cls}, TENSOR_NOT_REQUIRED);
+    cls_b = create_tensor(tn(LLM_TENSOR_CLS, "bias"),   {n_cls},         TENSOR_NOT_REQUIRED);
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i]; // JinaBertLayer
 
