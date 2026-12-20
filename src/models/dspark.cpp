@@ -501,7 +501,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
 llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) : graph_base(params) {
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd || ubatch.embd_row) {
+    if (ubatch.has_embd() || ubatch.embd_row) {
         build_inject();
         return;
     }
@@ -559,7 +559,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
 
     // KV cache injection: fused target features from the encoder
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd || ubatch.embd_row) {
+    if (ubatch.has_embd() || ubatch.embd_row) {
         ggml_tensor * inp_g = build_inject_inp(*this, model);
         cb(inp_g, "inp_g_embeddings", -1);
 
@@ -743,7 +743,7 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
     };
 
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd || ubatch.embd_row) {
+    if (ubatch.has_embd() || ubatch.embd_row) {
         ggml_tensor * inp_g = build_inject_inp(*this, model);
         cb(inp_g, "main_x", -1);
 
