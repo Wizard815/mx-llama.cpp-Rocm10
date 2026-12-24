@@ -276,8 +276,9 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
     char * src1_q8_1_d   = nullptr;
     bool   src1_q8_1_hit = false;
     if (repack_q8_1_cache_gemm()) {
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         src1_q8_1_d = ggml_cuda_q8_1_cache_acquire(ctx, src1,
-            16 + (int) mmq_get_q8_1_ds_layout(src0->type), ne10_padded, s11, s11 * n_cols, s11 * n_cols,
+            16 + (int) mmq_get_q8_1_ds_layout(src0->type, cc), ne10_padded, s11, s11 * n_cols, s11 * n_cols,
             src1_q8_1_nbytes, src1_q8_1_hit);
     }
     if (src1_q8_1_d == nullptr) {
