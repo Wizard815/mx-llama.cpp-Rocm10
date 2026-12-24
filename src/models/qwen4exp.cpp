@@ -373,6 +373,34 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+llama_model::memory_layers llama_model_qwen4exp::get_memory_layers(const llama_memory_params & params, const llama_cparams &) const {
+    // fork: key the trunk filters on the tensors the file has, see get_memory_layers_trunk_loaded
+    memory_layers res = get_memory_layers_trunk_loaded();
+
+    if (hparams.indexer_head_size > 0) {
+        // QSA runs on the dense-attention layers only. Same rule as the attention
+        // filter: the indexer cache must cover exactly the blocks that run, or the
+        // graph asks the cache for a layer it never registered (map_layer_ids::at throws)
+        res.idx = [this](uint32_t il) {
+            return il < hparams.n_layer() && il < layers.size() && layers[il].index_q_proj != nullptr && !hparams.is_recr(il);
+        };
+    }
+
+    // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        res.attn = [this](uint32_t il) { return il >= hparams.n_layer(); };
+        res.recr = [](uint32_t)        { return false; };
+        if (res.idx) {
+            res.idx = [this](uint32_t il) { return il >= hparams.n_layer(); };
+        }
+    }
+
+    // a null idx filter means the GGUF has no indexer tensors
+    res.use_idx = true;
+
+    return res;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
         return std::make_unique<graph_mtp>(params);
@@ -1374,7 +1402,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
         ggml_element_size(Qcur_full) * n_embd_head);
-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
     cb(gate, "gate_reshaped", il);
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -1405,10 +1432,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     }
     cb(cur, "attn_pregate", il);
 
+    // the sigmoid reads the strided gate view in place: gate the attention output per head
+    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
+    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
     cb(cur, "attn_gated", il);
 
     cur = build_lora_mm(model.layers[il].wo, cur);

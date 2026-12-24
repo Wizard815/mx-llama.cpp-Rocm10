@@ -177,7 +177,7 @@ static void * rms_norm_mb_scratch_for(ggml_backend_cuda_context & ctx) {
 }
 
 template <int block_size, bool clamped = false, bool do_multiply = false, bool do_add = false>
-static __global__ void norm_f32(const float * x,
+static __global__ void __launch_bounds__(block_size, 1) norm_f32(const float * x,
                                 float *       dst,
                                 const int     ncols,
                                 const int     nchannels,
@@ -255,7 +255,7 @@ static __global__ void norm_f32(const float * x,
 }
 
 template <int block_size>
-static __global__ void group_norm_f32(const float * x, float * dst, const int group_size, const int ne_elements, const float eps) {
+static __global__ void __launch_bounds__(block_size, 1) group_norm_f32(const float * x, float * dst, const int group_size, const int ne_elements, const float eps) {
     // blockIdx.x: num_groups idx
     // threadIdx.x: block_size idx
     const int start =     blockIdx.x*group_size + threadIdx.x;
@@ -330,7 +330,7 @@ struct rms_norm_convert_dst {
 // do_pair: blockIdx.z >= nsamples runs a second same-shape norm on x1/dst1 (the GDN q and k l2 norms in one launch).
 template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, bool clamped = false,
           int n_resid = 0, bool do_pair = false, typename T_convert = void>
-static __global__ void rms_norm_f32(const T *     x,
+static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *     x,
                                     T *           dst,
                                     const int     ncols,
                                     const int     nchannels,
@@ -612,7 +612,7 @@ static __global__ void rms_norm_f32(const T *     x,
 }
 
 template <int block_size>
-static __global__ void rms_norm_back_f32(
+static __global__ void __launch_bounds__(block_size, 1) rms_norm_back_f32(
         const float * grad, const float * xf, float * dst, const int ncols, const float eps) {
     const int row = blockIdx.x*blockDim.y + threadIdx.y;
     const int tid = threadIdx.x;
@@ -699,7 +699,7 @@ static __global__ void rms_norm_back_f32(
 // }
 
 template <int block_size, bool clamped = false>
-static __global__ void l2_norm_f32(
+static __global__ void __launch_bounds__(block_size, 1) l2_norm_f32(
         const float * x, float * dst, const int ncols, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample, const float eps) {
     const int nrows = gridDim.x;
@@ -762,7 +762,7 @@ static __global__ void l2_norm_f32(
 // l2_norm with an optional per-column weight before it and SCALE (+ an optional MUL by a per-channel/sample factor) after it,
 // with the reduction of l2_norm_f32
 template <int block_size, bool has_w, bool has_f>
-static __global__ void l2_clip_f32(
+static __global__ void __launch_bounds__(block_size, 1) l2_clip_f32(
         const float * x, const float * w, const float * f, float * dst, const int ncols, const int nchannels, const int nsamples,
         const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
         const int64_t w_stride_row, const int64_t w_stride_channel, const int64_t w_stride_sample,
