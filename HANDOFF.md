@@ -5,12 +5,13 @@ For any model or person picking this repo up without the earlier chats. Written 
 llama.cpp fork tuned for the MI50 (gfx906), used by Argos.
 
 ## Read first
+- **Read the longer notes too:** this repo's branch `handoff` has its own `HANDOFF.md` with branches, build steps and ordered tasks.
 - `AGENTS.md`: layout and rules.
 - Handoff share: `memory/servers-and-fans.md`, `files/mx-llama/`.
 
 ## Where things stand
 - Default branch is `master`. PR 21 was merged on 2026-12-24.
-- Draft PRs 12 (prefill) and 14 (decode switches) are open.
+- Branch `handoff` is `master` plus draft PRs 12 (prefill) and 14 (decode switches). **That mix has never been compiled.** Don't deploy it.
 
 ## Next steps
 - Find why turbo4/turbo4 decodes about 30% slower than turbo4/q8_0 on the MI50. The full brief is on the share.
