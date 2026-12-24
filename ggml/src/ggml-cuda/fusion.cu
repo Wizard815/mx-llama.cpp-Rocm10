@@ -2565,7 +2565,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             // fusing only at one token never fired under MTP at all.
             // The dense fusion admits Q8_0 and MXFP4, the MoE fusion admits every repacked type.
             const bool fusion_types_ok = ids == nullptr
-                ? ggml_cuda_repack_mmv_fusion_supported(src0) && ggml_cuda_repack_mmv_fusion_supported(gate->src[0])
+                ? ggml_cuda_repack_mmv_fusion_supported(src0) && ggml_cuda_repack_mmv_fusion_supported(gate->src[0]) &&
+                  src0->type == gate->src[0]->type // the dense fused host reads both weights as src0's type
                 : ggml_cuda_repack_mmv_id_fusion_supported(src0) && ggml_cuda_repack_mmv_id_fusion_supported(gate->src[0]);
             if (ggml_cuda_repack_mul_mat_should_fire(src0) &&
                 ggml_cuda_repack_mul_mat_should_fire(gate->src[0]) &&
