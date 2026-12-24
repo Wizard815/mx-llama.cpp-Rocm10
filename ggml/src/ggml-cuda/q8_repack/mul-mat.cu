@@ -304,6 +304,49 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
     }
 }
 
+// GGML_CUDA_RP_MMV1_LANES=16|32: lanes per row for the generic one-token mat-vec (default 64).
+// A row needs 4 sub-blocks per lane, else the 64-lane shape stays.
+static int rp_mmv1_lanes(const int64_t ne00) {
+    static const int lanes_env = [] {
+        const char * e = getenv("GGML_CUDA_RP_MMV1_LANES");
+        const int    v = e != nullptr ? atoi(e) : 64;
+        return v == 16 || v == 32 ? v : 64;
+    }();
+    return ne00 / 32 >= 4 * lanes_env ? lanes_env : 64;
+}
+
+template <ggml_type WT, bool FUSED>
+static void rp_mmv1_launch(const uint8_t * w, const block_q8_1 * xq, float * dst_d,
+        const int64_t ne00, const int64_t ne01, cudaStream_t stream,
+        const uint8_t * w_gate = nullptr, const float * x_bias = nullptr, const float * gate_bias = nullptr,
+        const ggml_glu_op glu_op = GGML_GLU_OP_REGLU) {
+    switch (rp_mmv1_lanes(ne00)) {
+        case 16: {
+            // 16 lanes to a row, 32 rows per block
+            const dim3 grid((ne01 + 31) / 32, 1, 1);
+            mul_mat_vec_rp<WT, 32, 8, false, 16, FUSED><<<grid, 512, 0, stream>>>(
+                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                nullptr, 1, 0, 0, 0,
+                w_gate, x_bias, gate_bias, glu_op);
+        } break;
+        case 32: {
+            // 32 lanes to a row, 8 rows per block
+            const dim3 grid((ne01 + 7) / 8, 1, 1);
+            mul_mat_vec_rp<WT, 8, 4, false, 32, FUSED><<<grid, 256, 0, stream>>>(
+                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                nullptr, 1, 0, 0, 0,
+                w_gate, x_bias, gate_bias, glu_op);
+        } break;
+        default: {
+            const dim3 grid((ne01 + 15) / 16, 1, 1);
+            mul_mat_vec_rp<WT, 16, 16, false, 64, FUSED><<<grid, 1024, 0, stream>>>(
+                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                nullptr, 1, 0, 0, 0,
+                w_gate, x_bias, gate_bias, glu_op);
+        } break;
+    }
+}
+
 // Dispatch one 2D slice: mat-vec vs tiled GEMM.
 static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const uint8_t * w, const block_q8_1 * xq,
@@ -327,42 +370,24 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
                     nullptr, nullptr, nullptr, 0, 1, 0, 0, 0,
                     nullptr, nullptr, nullptr, GGML_GLU_OP_REGLU);
             } break;
-            case GGML_TYPE_MXFP4: {
-                const dim3 grid((ne01 + 15) / 16, 1, 1);
-                mul_mat_vec_rp<GGML_TYPE_MXFP4, 16, 16, false><<<grid, 1024, 0, stream>>>(
-                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, 1, 0, 0, 0);
-            } break;
-            case GGML_TYPE_IQ4_NL: {
-                const dim3 grid((ne01 + 15) / 16, 1, 1);
-                mul_mat_vec_rp<GGML_TYPE_IQ4_NL, 16, 16, false><<<grid, 1024, 0, stream>>>(
-                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, 0, 0, 0, 1, 0, 0, 0);
-            } break;
-            case GGML_TYPE_Q5_1: {
-                const dim3 grid((ne01 + 15) / 16, 1, 1);
-                mul_mat_vec_rp<GGML_TYPE_Q5_1, 16, 16, false><<<grid, 1024, 0, stream>>>(
-                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, 0, 0, 0, 1, 0, 0, 0);
-            } break;
-            case GGML_TYPE_Q5_K: {
-                const dim3 grid((ne01 + 15) / 16, 1, 1);
-                mul_mat_vec_rp<GGML_TYPE_Q5_K, 16, 16, false><<<grid, 1024, 0, stream>>>(
-                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, 0, 0, 0, 1, 0, 0, 0);
-            } break;
-            case GGML_TYPE_Q4_K: {
-                const dim3 grid((ne01 + 15) / 16, 1, 1);
-                mul_mat_vec_rp<GGML_TYPE_Q4_K, 16, 16, false><<<grid, 1024, 0, stream>>>(
-                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, 0, 0, 0, 1, 0, 0, 0);
-            } break;
-            case GGML_TYPE_Q6_K: {
-                const dim3 grid((ne01 + 15) / 16, 1, 1);
-                mul_mat_vec_rp<GGML_TYPE_Q6_K, 16, 16, false><<<grid, 1024, 0, stream>>>(
-                    w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                    nullptr, 0, 0, 0, 1, 0, 0, 0);
-            } break;
+            case GGML_TYPE_MXFP4:
+                rp_mmv1_launch<GGML_TYPE_MXFP4, false>(w, xq, dst_d, ne00, ne01, stream);
+                break;
+            case GGML_TYPE_IQ4_NL:
+                rp_mmv1_launch<GGML_TYPE_IQ4_NL, false>(w, xq, dst_d, ne00, ne01, stream);
+                break;
+            case GGML_TYPE_Q5_1:
+                rp_mmv1_launch<GGML_TYPE_Q5_1, false>(w, xq, dst_d, ne00, ne01, stream);
+                break;
+            case GGML_TYPE_Q5_K:
+                rp_mmv1_launch<GGML_TYPE_Q5_K, false>(w, xq, dst_d, ne00, ne01, stream);
+                break;
+            case GGML_TYPE_Q4_K:
+                rp_mmv1_launch<GGML_TYPE_Q4_K, false>(w, xq, dst_d, ne00, ne01, stream);
+                break;
+            case GGML_TYPE_Q6_K:
+                rp_mmv1_launch<GGML_TYPE_Q6_K, false>(w, xq, dst_d, ne00, ne01, stream);
+                break;
             default: GGML_ABORT("unsupported repack type");
         }
         return;
@@ -530,33 +555,18 @@ void ggml_cuda_mul_mat_vec_repacked_fused(ggml_backend_cuda_context & ctx,
         const float * x_bias_s    = x_bias    ? x_bias    + (i3 * ne12 + i2) * ne01 : nullptr;
         const float * gate_bias_s = gate_bias ? gate_bias + (i3 * ne12 + i2) * ne01 : nullptr;
 
-        const dim3 grid((ne01 + 15) / 16, 1, 1);
         if (src0->type == GGML_TYPE_MXFP4) {
-            mul_mat_vec_rp<GGML_TYPE_MXFP4, 16, 16, false, 64, true><<<grid, 1024, 0, stream>>>(
-                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                nullptr, 1, 0, 0, 0,
-                w_gate, x_bias_s, gate_bias_s, glu_op);
+            rp_mmv1_launch<GGML_TYPE_MXFP4, true>(w, xq, dst_d, ne00, ne01, stream, w_gate, x_bias_s, gate_bias_s, glu_op);
         } else if (src0->type == GGML_TYPE_IQ4_NL) {
-            mul_mat_vec_rp<GGML_TYPE_IQ4_NL, 16, 16, false, 64, true><<<grid, 1024, 0, stream>>>(
-                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                nullptr, 1, 0, 0, 0,
-                w_gate, x_bias_s, gate_bias_s, glu_op);
+            rp_mmv1_launch<GGML_TYPE_IQ4_NL, true>(w, xq, dst_d, ne00, ne01, stream, w_gate, x_bias_s, gate_bias_s, glu_op);
         } else if (src0->type == GGML_TYPE_Q5_K) {
-            mul_mat_vec_rp<GGML_TYPE_Q5_K, 16, 16, false, 64, true><<<grid, 1024, 0, stream>>>(
-                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                nullptr, 1, 0, 0, 0,
-                w_gate, x_bias_s, gate_bias_s, glu_op);
+            rp_mmv1_launch<GGML_TYPE_Q5_K, true>(w, xq, dst_d, ne00, ne01, stream, w_gate, x_bias_s, gate_bias_s, glu_op);
         } else if (src0->type == GGML_TYPE_Q4_K) {
-            mul_mat_vec_rp<GGML_TYPE_Q4_K, 16, 16, false, 64, true><<<grid, 1024, 0, stream>>>(
-                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                nullptr, 1, 0, 0, 0,
-                w_gate, x_bias_s, gate_bias_s, glu_op);
+            rp_mmv1_launch<GGML_TYPE_Q4_K, true>(w, xq, dst_d, ne00, ne01, stream, w_gate, x_bias_s, gate_bias_s, glu_op);
         } else if (src0->type == GGML_TYPE_Q6_K) {
-            mul_mat_vec_rp<GGML_TYPE_Q6_K, 16, 16, false, 64, true><<<grid, 1024, 0, stream>>>(
-                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
-                nullptr, 1, 0, 0, 0,
-                w_gate, x_bias_s, gate_bias_s, glu_op);
+            rp_mmv1_launch<GGML_TYPE_Q6_K, true>(w, xq, dst_d, ne00, ne01, stream, w_gate, x_bias_s, gate_bias_s, glu_op);
         } else {
+            const dim3 grid((ne01 + 15) / 16, 1, 1);
             mul_mat_vec_q8_0_repacked<16, 16, false, 64, true><<<grid, 1024, 0, stream>>>(
                 w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
                 nullptr, nullptr, nullptr, 0, 1, 0, 0, 0,
