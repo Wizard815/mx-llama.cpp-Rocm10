@@ -2,13 +2,15 @@
 
 State on 2026-12-24. Read this first, then `GFX906-ROCM10.md` (every switch and the build).
 
+**Which branch to start from:** run servers from the last `master` build that was tested on an MI50. Work on `handoff`, which adds PRs 12 and 14 and **has never been compiled**. If the pull request from `handoff` has been merged, that warning applies to `master` too: build and test before you deploy.
+
 ## What this is
 
 llama.cpp fork tuned for AMD gfx906 (MI50, MI60, Radeon VII) on a custom ROCm 10. It is the daily engine behind Argos. Default branch: `master`.
 
 ## State
 
-- `master` = `0f30951f8`. PR 21 (upstream ggml-org/llama.cpp to `cd2112da`) was merged 2026-12-24. It passed on real gfx906 hardware on 2026-12-21 at `941fe116`: backend op tests, Q2_K, MTP loading, a daily model, and KV-cache-full (it fixes HTTP 500s when the unified KV cache fills up). Not run: RPC, and `-sm tensor` across two cards.
+- `master` at `0f30951f8` is the last tested point: PR 21 (upstream ggml-org/llama.cpp to `cd2112da`) was merged 2026-12-24. It passed on real gfx906 hardware on 2026-12-21 at `941fe116`: backend op tests, Q2_K, MTP loading, a daily model, and KV-cache-full (it fixes HTTP 500s when the unified KV cache fills up). Not run: RPC, and `-sm tensor` across two cards.
 - `handoff` (this branch) = `master` + PR 12 (prefill) + PR 14 (decode) + this file. Both merged without conflicts. **This combination has never been compiled.** Do not deploy from it before step 1 below.
 
 ## Branches that matter
@@ -57,3 +59,17 @@ No ROCm on the machine? Compile check only: Ubuntu 26.04 has ROCm 7.1 packages (
 - Commit trailer here is `Assisted-by: <model>`, not `Co-authored-by`.
 - A speed change goes to master only with an MI50 before/after. Otherwise leave it behind a switch that is off.
 - No IP addresses, server paths or tokens in this public repo.
+- Build and test on a real MI50 before you deploy: CI can't see speed or card faults.
+
+## Also open
+
+- Find why turbo4/turbo4 decodes about 30% slower than turbo4/q8_0 on the MI50. The full brief is on the share (`HomeLab/handoff`, `files/mx-llama/`).
+
+## Don't
+- Don't squash upstream syncs.
+- Don't merge a fix before a live test.
+- Don't put addresses, hostnames, logins, people's names or keys in this repo. Secrets live in environment files on the servers; docs name the variable only.
+- Don't deploy, restart or change live settings without Wizard's OK. Tag the running image first so there is a way back.
+
+## The rest of the notes
+The full handoff (all systems, live paths, per-topic notes, project memory) is on the homelab NAS share: `HomeLab/handoff/START-HERE.md`. It isn't in this repo because it holds private details.
