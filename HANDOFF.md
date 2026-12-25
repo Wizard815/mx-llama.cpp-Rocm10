@@ -2,7 +2,7 @@
 
 State on 2026-12-24. Read this first, then `GFX906-ROCM10.md` (every switch and the build).
 
-**Which branch to start from:** work on `master`. The owner merged PRs 12 and 14 into it on 2026-12-24. That broke the build, and PR 23 (`9dea17bc4`) fixed it. **It compiles for gfx906 but has never run on a card.** For running servers, stay on the last tested commit, `0f30951f8`, until step 1 below passes.
+**Which branch to start from:** `handoff`. Pull requests go into `handoff` too, see "Branches and pull requests". `master` holds what the owner has approved. **For running servers, stay on the last tested commit, `0f30951f8`**, until step 1 below passes: PRs 12 and 14 are on `master` since 2026-12-24, and PR 23 (`9dea17bc4`) fixed the build they broke. It compiles for gfx906 but has never run on a card.
 
 ## What this is
 
@@ -13,11 +13,23 @@ llama.cpp fork tuned for AMD gfx906 (MI50, MI60, Radeon VII) on a custom ROCm 10
 - `master` at `0f30951f8` is the last tested point: PR 21 (upstream ggml-org/llama.cpp to `cd2112da`) was merged 2026-12-24. It passed on real gfx906 hardware on 2026-12-21 at `941fe116`: backend op tests, Q2_K, MTP loading, a daily model, and KV-cache-full (it fixes HTTP 500s when the unified KV cache fills up). Not run: RPC, and `-sm tensor` across two cards.
 - `master` now also has PR 12 (prefill) and PR 14 (decode). The whole `ggml-hip` target builds for gfx906 at `9dea17bc4` with ROCm 7.1 packages, RCCL off. **Not built on the ROCm 10 SDK yet, and never run on a card together.** Do not deploy past `0f30951f8` before step 1 below.
 
+## Branches and pull requests
+
+The owner's rule, 2026-12-25:
+
+- **Start from `handoff`.** Make a new branch from it and open your pull request into `handoff`, not `master`.
+- **Claude merges, local models do not.** Claude merges pull requests into `handoff`, and the next work builds on that.
+- **`master` gets only what the owner has approved.** Claude takes an approved pull request there, then brings `handoff` level
+  with `master` again. `handoff` can hold work that is not approved yet, so approving one pull request does not move the rest of
+  it: Claude carries over only that pull request's own commits. Keep each pull request to one change, so this stays easy.
+- Never push straight to `handoff` or `master`, and never go around the review rule.
+- A pull request can go into `handoff` once it compiles. The MI50 rules below still hold for `master`.
+
 ## Branches that matter
 
 | Branch | What it holds | State |
 |---|---|---|
-| `handoff` | Same code as `master`, plus this longer file | Nothing else waits on it |
+| `handoff` | Where work starts and pull requests go | Same code as `master` on 2026-12-25, plus this file |
 | `claude/project-thread-mlxpmv` (PR 12, merged) | Prefill: shared q8_1 activation, Q6_K tile with 8 rows per thread, MoE column skip, BF16 all-reduce fix | Commit `34c28cd` built and ran. The head `d2b2cd6` only compiles, as part of `master` |
 | `claude/project-thread-xjrtx1` (PR 14, merged) | Two decode switches, both off by default | Compiles as part of `master`, never run |
 | `Tiles-Test` | rayakame's 64-row tiled weights | Built and tested on one 16 GB card. No PR to master until the owner says the two-card A/B is good. Now conflicts with master in `common.cuh`, `ggml-cuda.cu`, `mmvq.cu`, and in `tests/test-backend-ops.cpp`, which upstream split into `tests/test-backend-ops/` |
@@ -67,7 +79,7 @@ No ROCm on the machine? Compile check only: Ubuntu 26.04 has ROCm 7.1 packages (
 
 ## Don't
 - Don't squash upstream syncs.
-- Don't merge a fix before a live test.
+- Don't take a fix to `master` before a live test.
 - Don't put addresses, hostnames, logins, people's names or keys in this repo. Secrets live in environment files on the servers; docs name the variable only.
 - Don't deploy, restart or change live settings without Wizard's OK. Tag the running image first so there is a way back.
 
