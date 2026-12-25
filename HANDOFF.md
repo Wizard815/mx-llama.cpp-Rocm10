@@ -18,10 +18,12 @@ llama.cpp fork tuned for AMD gfx906 (MI50, MI60, Radeon VII) on a custom ROCm 10
 The owner's rule, 2026-12-25:
 
 - **Start from `handoff`.** Make a new branch from it and open your pull request into `handoff`, not `master`.
-- **Claude merges, local models do not.** Claude merges pull requests into `handoff`, and the next work builds on that.
-- **`master` gets only what the owner has approved.** Claude takes an approved pull request there, then brings `handoff` level
-  with `master` again. `handoff` can hold work that is not approved yet, so approving one pull request does not move the rest of
-  it: Claude carries over only that pull request's own commits. Keep each pull request to one change, so this stays easy.
+- **Local models build this project from now on.** Claude is no longer on it day to day, and joins only when the owner asks.
+- **The owner merges into `handoff`**, unless the owner has told you that you may. While one pull request waits, take the next
+  task on its own branch from `handoff`. If it needs the waiting work, branch from that work and say so in the pull request.
+- **`master` gets only what the owner has approved.** `handoff` can hold work that is not approved yet, so an approved pull
+  request goes there with its own commits only, on a pull request of its own. After that, `master` is merged back into `handoff`.
+  Do this only when the owner asks you to. Keep each pull request to one change, so it stays easy.
 - Never push straight to `handoff` or `master`, and never go around the review rule.
 - A pull request can go into `handoff` once it compiles. The MI50 rules below still hold for `master`.
 
@@ -35,7 +37,7 @@ The owner's rule, 2026-12-25:
 | `Tiles-Test` | rayakame's 64-row tiled weights | Built and tested on one 16 GB card. No PR to master until the owner says the two-card A/B is good. Now conflicts with master in `common.cuh`, `ggml-cuda.cu`, `mmvq.cu`, and in `tests/test-backend-ops.cpp`, which upstream split into `tests/test-backend-ops/` |
 | `local/bonsai-sidecar` | Container files for the PrismML (Bonsai ternary) build | In use as a separate container |
 | `mx-llamacpp-bonsai-wip` | Old one-binary Prism port | Does not build, see task 5 |
-| `gemma-upstream-ports` | Gemma 4 fixes for `-sm tensor`, MTP drafter split and state save/restore | Commit `b8b1284e7` has no patch-identical commit on master. Check whether master already has the fixes another way before porting |
+| `gemma-upstream-ports` | Gemma 4 fixes for `-sm tensor`, MTP drafter split and state save/restore | **Already in master** as `a3bc48c2a`, the same change. Nothing to port |
 
 Other branches are already merged or old. `fair-prompt-scheduling`, both LoRA repack branches and `fix/gemma-tensor-split` have patch-identical commits on master.
 
@@ -54,6 +56,9 @@ No ROCm on the machine? Compile check only: Ubuntu 26.04 has ROCm 7.1 packages (
 5. **Bonsai without the sidecar.** Do not start by fixing `mx-llamacpp-bonsai-wip`. master now has Prism's Hadamard loading and the PTQ1_0 type from upstream. First run the Q2_0 Bonsai files on current master with `-sm layer -fa on`. If the output is coherent, only PQ2_0 and the PTQ1_0 GPU kernels are left to port from PrismML-Eng/llama.cpp branch `prism`. The WIP branch still has conflict markers in 7 files and deletes unrelated code (about 1,400 lines under `ggml-hexagon` and `DialogManageModels.svelte`), so never merge it as it is.
 6. **Next upstream sync.** Expect about 7 conflict files. Upstream `ca717f305` matters for `-sm tensor`.
 7. `test_systemone_shared_prompt` fails on master (child slots wait more than one batch for the parent) and needs its own fix.
+
+**Waiting on the owner:** `Tiles-Test` needs an A/B on two cards. When the owner says it is good, bring it onto a new branch from
+`handoff` and settle the conflicts listed under "Branches that matter".
 
 ## Traps
 
