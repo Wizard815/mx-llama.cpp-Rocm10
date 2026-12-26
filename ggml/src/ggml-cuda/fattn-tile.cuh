@@ -442,10 +442,24 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(const int DKQ,
     return (ggml_cuda_fattn_tile_get_config(DKQ, DV, ncols, gfx906) >> 23) & ((1 << 9) - 1);
 }
 
+template<bool use_sparse>
+static __device__ __forceinline__ const half2 * flash_attn_tile_row(
+        const half2 * const KV, const int stride_KV, const int i, const int i_sup, const int32_t * const rows) {
+    if constexpr (use_sparse) {
+        return KV + int64_t(rows[min(i, i_sup - 1)])*stride_KV;
+    } else {
+        GGML_UNUSED(i_sup);
+        GGML_UNUSED(rows);
+        return KV + i*stride_KV;
+    }
+}
+
 // TODO: deduplicate with mma-f16
-template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
+// use_sparse: KV points to row 0 and tile row i is loaded from row rows[i]. Past the end of the list the last row is repeated.
+template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check, bool use_sparse = false>
 static __device__ __forceinline__ void flash_attn_tile_load_tile(
-        const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int stride_KV, const int i_sup) {
+        const half2 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int stride_KV, const int i_sup,
+        const int32_t * const __restrict__ rows = nullptr) {
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
@@ -476,7 +490,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
                     const __align__(16) half2 zero[cpy_ne] = {{0.0f, 0.0f}};
                     ggml_cuda_memcpy_1<cpy_nb>(
                         tile_KV + i*(J/2 + J_padding) + j,
-                        !oob_check || i < i_sup ? KV + i*stride_KV + j : zero);
+                        !oob_check || i < i_sup ? flash_attn_tile_row<use_sparse>(KV, stride_KV, i, i_sup, rows) + j : zero);
                 }
             }
         }
@@ -493,9 +507,11 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
     ggml_cuda_unroll<7>{}(load);
 }
 
-template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
+// use_sparse: KV points to row 0 and tile row i is loaded from row rows[i]. Past the end of the list the last row is repeated.
+template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check, bool use_sparse = false>
 static __device__ __forceinline__ void flash_attn_tile_load_tile(
-        const half2 * const __restrict__ KV, float * const __restrict__ tile_KV, const int stride_KV, const int i_sup) {
+        const half2 * const __restrict__ KV, float * const __restrict__ tile_KV, const int stride_KV, const int i_sup,
+        const int32_t * const __restrict__ rows = nullptr) {
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
@@ -526,7 +542,7 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
                     const half2 zero[cpy_ne/2] = {{0.0f, 0.0f}};
                     __align__(16) half2 tmp_h2[cpy_ne/2];
                     ggml_cuda_memcpy_1<sizeof(tmp_h2)>(
-                        tmp_h2, !oob_check || i < i_sup ? KV + i*stride_KV + j : zero);
+                        tmp_h2, !oob_check || i < i_sup ? flash_attn_tile_row<use_sparse>(KV, stride_KV, i, i_sup, rows) + j : zero);
 
                     __align__(16) float2 tmp_f2[cpy_ne/2];
 #pragma unroll
@@ -592,7 +608,7 @@ static __device__ __forceinline__ void flash_attn_tile_sync_lds() {
 
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
-    bool use_logit_softcap, bool oob_check, bool kv_prefetch, typename T_vec_dot>
+    bool use_logit_softcap, bool oob_check, bool kv_prefetch, bool use_sparse, typename T_vec_dot>
 static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
         T_vec_dot   * const Q_tmp,
         const half2 * const __restrict__ K_h2,
@@ -601,7 +617,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
         const int k_VKQ_0,
         const int k_VKQ_sup,
         const int k_KQ_0,
-        float * KQ_acc) {
+        float * KQ_acc,
+        const int32_t * const __restrict__ rows) {
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
@@ -609,7 +626,11 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     constexpr int cpw   = ncols > nwarps ? ncols/nwarps : 1; // Q columns per warp
     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
 
-    if constexpr (!kv_prefetch) {
+    if constexpr (use_sparse) {
+        flash_attn_tile_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check, use_sparse>
+            (K_h2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_sup, rows + k_VKQ_0);
+        __syncthreads();
+    } else if constexpr (!kv_prefetch) {
         flash_attn_tile_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
             (K_h2 + int64_t(k_VKQ_0)*stride_K2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_sup);
         __syncthreads();
@@ -669,7 +690,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
 
 // Function that performs a single iteration of the main loop over up to nbatch_fa tokens.
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int DV, int nbatch_fa, int nbatch_K,
-    bool use_logit_softcap, bool oob_check, bool kv_prefetch, typename T_vec_dot, typename T_KQ, typename T_acc>
+    bool use_logit_softcap, bool oob_check, bool kv_prefetch, bool use_sparse, typename T_vec_dot, typename T_KQ, typename T_acc>
 static __device__ __forceinline__ void flash_attn_tile_iter(
         T_vec_dot * const Q_tmp,
         const half2 * const __restrict__ K_h2,
@@ -689,7 +710,9 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         T_acc * const VKQ,
         const int k_VKQ_0,
         const int k_VKQ_max,
-        const int col_Q_0) {
+        const int col_Q_0,
+        const int32_t * const __restrict__ rows) {
+    static_assert(!use_sparse || (!kv_prefetch && !oob_check), "sparse gather handles the end of the list itself");
     constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
@@ -754,13 +777,13 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                     (V_h2 + int64_t(k_VKQ_0)*stride_V2, nullptr, KV_pf, stride_V2);
             }
         }
-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, kv_prefetch>(
-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc);
+        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, kv_prefetch, use_sparse>(
+            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
     }
     if (nbatch_K_last > 0) {
         constexpr int k_KQ_0 = DKQ - nbatch_K_last;
-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, false>(
-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc);
+        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, false, use_sparse>(
+            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
     }
 
     // Apply logit softcap + mask, update KQ_max:
@@ -783,8 +806,15 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             }
 
             if (!oob_check || i_KQ < k_VKQ_sup) {
-                KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += (ncols2 > 1 || mask) ?
-                    slope*__half2float(kv_prefetch ? mask_pf[jc0][i_KQ_0/(np*warp_size)] : mask[j*stride_mask + k_VKQ_0 + i_KQ]) : 0.0f;
+                if constexpr (use_sparse) {
+                    // Repeat and mask the last row past the end of the list. No branches here or in the K/V load: on gfx906
+                    // they split the unrolled loop body and the kernel spills VGPRs.
+                    const float mask_value = __half2float(mask[int64_t(j)*stride_mask + rows[k_VKQ_0 + min(i_KQ, k_VKQ_sup - 1)]]);
+                    KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += i_KQ < k_VKQ_sup ? mask_value : -INFINITY;
+                } else {
+                    KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += (ncols2 > 1 || mask) ?
+                        slope*__half2float(kv_prefetch ? mask_pf[jc0][i_KQ_0/(np*warp_size)] : mask[j*stride_mask + k_VKQ_0 + i_KQ]) : 0.0f;
+                }
 
                 KQ_max_new[jc0] = fmaxf(KQ_max_new[jc0], KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] + FATTN_KQ_MAX_OFFSET);
             }
@@ -880,6 +910,10 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                 flash_attn_tile_pf_copy<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, false>
                     (K_h2 + int64_t(k_VKQ_pf)*stride_K2, nullptr, KV_pf, stride_K2);
             }
+        } else if constexpr (use_sparse) {
+            flash_attn_tile_load_tile<warp_size, nwarps, nbatch_V, DV, 0, oob_check, use_sparse>
+                (V_h2, KV_tmp, stride_V2, k_VKQ_sup - k0, rows + k_VKQ_0 + k0);
+            __syncthreads();
         } else {
             flash_attn_tile_load_tile<warp_size, nwarps, nbatch_V, DV, 0, oob_check>
                 (V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2, KV_tmp, stride_V2, k_VKQ_sup - k0);
@@ -954,7 +988,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     }
 }
 
-template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool gfx906, bool kv_prefetch> // D == head size
+// use_sparse: KV_max_ptr holds one list of K/V rows per (mask sequence, query), ne11 entries each, then the length of each list
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool gfx906, bool kv_prefetch, bool use_sparse = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_tile_get_nthreads(DKQ, DV, ncols1*ncols2, gfx906),
     kv_prefetch && !gfx906 && ncols1*ncols2 <= 4 ? 3 : ggml_cuda_fattn_tile_get_occupancy(DKQ, DV, ncols1*ncols2, gfx906))
 static __global__ void flash_attn_tile(
@@ -991,7 +1026,16 @@ static __global__ void flash_attn_tile(
     float2     * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
     GGML_UNUSED(KV_rows_ptr);
 
+    static_assert(!use_sparse || (ncols1 == 1 && ncols2 > 1 && !kv_prefetch), "bad sparse configuration");
+
     // Skip unused kernel variants for faster compilation:
+
+#ifndef GCN
+    if constexpr (use_sparse) {
+        NO_DEVICE_CODE;
+        return;
+    }
+#endif // GCN
 
     if ((use_logit_softcap && !(DV == 128 || DV == 256 || DV == 512))) {
         GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
@@ -1017,7 +1061,7 @@ static __global__ void flash_attn_tile(
 
     // In this kernel Q, K, V are matrices while i, j, k are matrix indices.
     // Run longest causal tiles first so long tails do not straggle at the end of a wave.
-    const int jt      = (gridDim.y == 1 && KV_max != nullptr) ? (int(gridDim.x) - 1 - int(blockIdx.x)) : int(blockIdx.x);
+    const int jt      = (!use_sparse && gridDim.y == 1 && KV_max != nullptr) ? (int(gridDim.x) - 1 - int(blockIdx.x)) : int(blockIdx.x);
     const int col_Q_0 = jt * ncols1; // Index of the first Q column for this CUDA block to work on.
 
     // padded GQA (gqa_ratio % ncols2 != 0): Q heads past the K/V group are zero and are not written
@@ -1031,6 +1075,9 @@ static __global__ void flash_attn_tile(
     const float * Q_f  = (const float *) (Q + nb03*sequence + nb02* head0);
     const half2 * K_h2 = (const half2 *) (K + nb13*sequence + nb12*z_KV);
     const half2 * V_h2 = (const half2 *) (V + nb23*sequence + nb22*z_KV); // K and V have same shape
+
+    const int64_t   list = use_sparse ? int64_t(sequence % ne33)*gridDim.x + jt : 0;
+    const int32_t * rows = use_sparse ? KV_max + list*ne11 : nullptr;
 
     const half * maskh = mask ? (const half *) (mask + nb33*(sequence % ne33) + nb32*(head0 % ne32)) : nullptr;
 
@@ -1143,30 +1190,31 @@ static __global__ void flash_attn_tile(
     }
 
     // Main loop over KV cache:
-    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + jt] : ne11;
+    const int k_VKQ_max = use_sparse ? KV_max[int64_t(ne33)*gridDim.x*ne11 + list] :
+        KV_max ? KV_max[sequence*gridDim.x + jt] : ne11;
     if (ncols2 == 1) {
         // Branch with out-of-bounds checks.
         int k_VKQ_0 = blockIdx.y*nbatch_fa;
         while (k_VKQ_0 <= k_VKQ_max - nbatch_fa) {
             constexpr bool oob_check = false;
-            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, false>
+            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, false, false>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, KV_pf,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0);
+                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, rows);
             k_VKQ_0 += gridDim.y*nbatch_fa;
         }
         if (k_VKQ_0 < k_VKQ_max) {
             constexpr bool oob_check = true;
-            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, false>
+            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, false, false>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, KV_pf,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0);
+                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, rows);
         }
     } else {
         // Branch without out-of-bounds checks.
         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
             constexpr bool oob_check = false;
-            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, kv_prefetch>
+            flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, kv_prefetch, use_sparse>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, KV_pf,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0);
+                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, rows);
         }
     }
 
@@ -1410,6 +1458,18 @@ static void launch_fattn_tile_cols(ggml_backend_cuda_context & ctx, ggml_tensor 
     launch_fattn_tile_cfg<DKQ, DV, cols_per_block, ncols2, use_logit_softcap, false, false>(ctx, dst, cc);
 }
 
+#ifdef GGML_USE_HIP
+// The sparse launch has one query per block, so ncols2 is the total number of Q columns per block.
+static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
+        const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
+    return DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
+        ggml_cuda_fattn_tile_get_config_amd(DKQ, DV, ncols2) != 0 && ggml_cuda_fattn_tile_get_config_amd_rdna(DKQ, DV, ncols2) != 0;
+}
+#endif // GGML_USE_HIP
+
+// true if the tile kernel gathers only the K/V rows that the mask keeps (GCN, GGML_FA_TILE_SPARSE)
+bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst);
+
 template <int DKQ, int DV, int ncols2, bool use_logit_softcap>
 static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
@@ -1418,6 +1478,18 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     const int cc = ggml_cuda_info().devices[id].cc;
 
 #ifdef GGML_USE_HIP
+    if constexpr (ggml_cuda_flash_attn_ext_tile_may_use_sparse(DKQ, DV, ncols2, use_logit_softcap)) {
+        if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst)) {
+            const int warp_size = 32;
+            const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, ncols2, cc, false) / warp_size;
+            const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, ncols2, cc, false);
+            fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, ncols2, use_logit_softcap, false, false, true>;
+            launch_fattn<DV, 1, ncols2>
+                (ctx, dst, fattn_kernel, nwarps, 0, nbatch_fa, true, true, false, true, warp_size);
+            return;
+        }
+    }
+
     if constexpr (DKQ <= 128) {
         if (Q->ne[1] > 32/ncols2) {
             constexpr int cols_per_block = 64;

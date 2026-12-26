@@ -325,6 +325,82 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 #endif // !defined(GGML_USE_MUSA)
 }
 
+// Off by default until it has an MI50 A/B on this fork.
+static bool ggml_cuda_fa_tile_sparse_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_FA_TILE_SPARSE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// Upstream's GCN break-even points for gathering the rows that the mask keeps instead of reading the whole cache.
+bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst) {
+    if (!GGML_CUDA_CC_IS_GCN(cc) || !ggml_cuda_fa_tile_sparse_enabled()) {
+        return false;
+    }
+
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const int64_t DKQ       = K->ne[0];
+    const int64_t DV        = V->ne[0];
+    const int64_t n_kv      = K->ne[1];
+    const int64_t gqa_ratio = Q->ne[2] / K->ne[2];
+    const int64_t n_kv_max  = ggml_get_op_params_i32(dst, 4);
+
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    if (mask == nullptr || mask->ne[0] != n_kv || mask->ne[1] < Q->ne[1] || mask->ne[2] != 1 || dst->src[5] != nullptr ||
+            max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
+    // the sparse variants exist for 2 or more Q heads per block only
+    if (gqa_ratio % 2 != 0 || n_kv % FATTN_KQ_STRIDE != 0) {
+        return false;
+    }
+    if (n_kv_max <= 0 || n_kv_max > n_kv/4) {
+        return false;
+    }
+
+    if (DV == DKQ) {
+        switch (DKQ) {
+            case  72:
+            case 128:
+                return n_kv >= 8192;
+            case  80:
+            case  96:
+            case 112:
+                return n_kv >= 16384;
+            case 256:
+                if (gqa_ratio == 2) {
+                    return (n_kv >= 16384 && n_kv_max <= DKQ) ||
+                           (n_kv >= 32768 && (Q->ne[1] == 1 || n_kv_max <= 2*DKQ));
+                }
+                return n_kv >= 4096 && (Q->ne[1] == 1 || n_kv_max < n_kv/8);
+            case 512:
+                return n_kv >= 16384 && gqa_ratio >= 16;
+            default:
+                return false;
+        }
+    }
+    if (DKQ == 192 && DV == 128) {
+        return n_kv >= 16384;
+    }
+    if (DKQ == 320 && DV == 256) {
+        return n_kv >= 65536 && gqa_ratio >= 64;
+    }
+    if (DKQ == 576 && DV == 512) {
+        return n_kv >= 32768 && gqa_ratio >= 32;
+    }
+    return false;
+}
+
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
 #ifdef GGML_USE_MUSA
     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
@@ -1059,7 +1135,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 }
             }
         } else {
-            if (Q->ne[1] <= 2) {
+            // With a sparse mask (e.g. Qwen4 QSA) the tile kernel converts and reads only the rows that the mask keeps,
+            // the vec kernel reads the whole cache for every token (centlakestefan/llama.cpp-mi50 cc73f80b8).
+            const bool sparse_rows = gqa_opt_applies && tile_kernel == BEST_FATTN_KERNEL_TILE &&
+                ggml_get_to_fp16_rows_cuda(K->type) && ggml_get_to_fp16_rows_cuda(V->type) &&
+                ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst);
+            if (Q->ne[1] <= 2 && !sparse_rows) {
                 return BEST_FATTN_KERNEL_VEC;
             }
         }
