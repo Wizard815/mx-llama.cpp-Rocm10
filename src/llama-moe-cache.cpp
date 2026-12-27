@@ -21,6 +21,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -82,6 +83,14 @@ struct moe_cache_lru {
     std::vector<int32_t> misses;
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
 
+    // swap rule of Strata (github.com/Niko1221/Strata, --adapt-min-gain): once the cache is full, a miss is only cached
+    // if its heat is more than swap_gain above the heat of the coldest cached expert, the CPU computes the other misses
+    // heat = uses of an expert, decayed with a half-life of heat_half_life tokens, off if swap_gain < 0
+    static constexpr double heat_half_life = 32.0;
+    float swap_gain = -1.0f;
+    std::vector<double> rank;                      // [n_layer*n_expert] log2(heat) at clock 0: it orders the experts at any clock
+    std::set<std::pair<double, int32_t>> coldest;  // (rank, slot) of the slots that hold an expert
+
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
         this->n_expert = n_expert;
@@ -89,6 +98,7 @@ struct moe_cache_lru {
         crf.assign((size_t) n_layer*n_expert, 0.0f);
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
+        rank.assign(swap_gain >= 0.0f ? (size_t) n_layer*n_expert : 0, -INFINITY);
         seen.assign(n_expert, 0);
         reset_slots(n_slots);
     }
@@ -113,6 +123,7 @@ struct moe_cache_lru {
         tail[0] = n_slots - 1;
         list_of.assign(n_slots, 0);
         n_filled = 0;
+        coldest.clear();
     }
 
     // move slot s to the most recently used end of list c
@@ -238,6 +249,49 @@ struct moe_cache_lru {
         return res;
     }
 
+    double heat(int32_t il, int32_t key) const {
+        return std::exp2(rank[key] - clock[il]/heat_half_life);
+    }
+
+    void use_heat(int32_t il, int32_t key, int32_t slot) {
+        if (slot < n_slots) {
+            coldest.erase({ rank[key], slot });
+        }
+        rank[key] = std::log2(heat(il, key) + 1.0) + clock[il]/heat_half_life;
+        if (slot < n_slots) {
+            coldest.insert({ rank[key], slot });
+        }
+    }
+
+    // the slot of the coldest expert that this plan() does not select, -1 if none
+    int32_t coldest_slot(int32_t il) const {
+        for (const auto & [r, s] : coldest) {
+            if (!is_selected(il, key_of[s])) {
+                return s;
+            }
+        }
+        return -1;
+    }
+
+    // the number of misses that are not hot enough to replace a cached expert, for misses in ascending heat
+    size_t n_cold(int32_t il) const {
+        size_t n = misses.size();
+        for (const auto & [r, s] : coldest) {
+            if (n == 0) {
+                break;
+            }
+            const int32_t key = key_of[s];
+            if (is_selected(il, key)) {
+                continue;
+            }
+            if (!(heat(il, make_key(il, misses[n - 1])) > heat(key_layer(key), key) + swap_gain)) {
+                break;
+            }
+            n--;
+        }
+        return n;
+    }
+
     struct fill {
         int32_t expert;
         int32_t slot;
@@ -277,6 +331,9 @@ struct moe_cache_lru {
         for (int32_t e : uniq) {
             const int32_t key = make_key(il, e);
             use(il, key);
+            if (swap_gain >= 0.0f) {
+                use_heat(il, key, slots[e]);
+            }
             if (slots[e] < n_slots) {
                 move(slots[e], class_of(key));
                 n_hit++;
@@ -287,13 +344,19 @@ struct moe_cache_lru {
 
         // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
         // all misses are used at the same clock, so their CRF compare without decay
-        const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
+        const bool swap = swap_gain >= 0.0f && n_zero > 0 && n_filled == n_slots;
+        size_t n_c = swap ? misses.size() : std::min(n_cpu(misses.size()), misses.size());
         if (n_c > 0) {
             std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
-                const float crf_a = crf[make_key(il, a)];
-                const float crf_b = crf[make_key(il, b)];
-                return crf_a != crf_b ? crf_a < crf_b : a < b;
+                const double v_a = swap ? rank[make_key(il, a)] : crf[make_key(il, a)];
+                const double v_b = swap ? rank[make_key(il, b)] : crf[make_key(il, b)];
+                return v_a != v_b ? v_a < v_b : a < b;
             });
+            if (swap) {
+                n_c = n_cold(il);
+            }
+        }
+        if (n_c > 0) {
             GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
             token_zero.assign(n_tokens, 0);
             size_t n_keep = n_c;
@@ -333,8 +396,12 @@ struct moe_cache_lru {
         // so consecutive experts often get consecutive slots and one upload
         std::sort(misses.begin(), misses.end());
         for (int32_t e : misses) {
-            const int32_t s = victim(il);
+            const int32_t s_cold = swap ? coldest_slot(il) : -1;
+            const int32_t s      = s_cold >= 0 ? s_cold : victim(il);
             if (key_of[s] >= 0) {
+                if (swap_gain >= 0.0f) {
+                    coldest.erase({ rank[key_of[s]], s });
+                }
                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
             } else {
                 n_filled++;
@@ -343,6 +410,9 @@ struct moe_cache_lru {
             key_of[s] = key;
             slots[e]  = s;
             move(s, class_of(key));
+            if (swap_gain >= 0.0f) {
+                coldest.insert({ rank[key], s });
+            }
             fills.push_back({ e, s });
         }
         clock[il] += n_tokens;
@@ -1118,6 +1188,7 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_lru::fill> cpu;
 
     float    cpu_share = 0.0f;
+    float    swap_gain = -1.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
 
@@ -1374,6 +1445,16 @@ struct llama_moe_cache::impl {
             }
         }
 
+        // LLAMA_MOE_CACHE_SWAP_GAIN=F replaces the fixed CPU share by the swap rule of moe_cache_lru, on the host: the device ops do not have it
+        if (const char * env = getenv("LLAMA_MOE_CACHE_SWAP_GAIN"); env != nullptr && *env != '\0' && atof(env) >= 0.0) {
+            if (n_zero > 0) {
+                swap_gain = (float) atof(env);
+                LLAMA_LOG_INFO("%s: MoE cache swap rule with a gain of %.2f uses in place of the CPU share\n", __func__, swap_gain);
+            } else {
+                LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_SWAP_GAIN needs a CPU share (--moe-cache-cpu-share) above 0, ignored\n", __func__);
+            }
+        }
+
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
@@ -1387,7 +1468,7 @@ struct llama_moe_cache::impl {
         // and the trace needs the selected experts on the host
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
-        bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+        bool in_graph = trace == nullptr && swap_gain < 0.0f && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -1407,6 +1488,7 @@ struct llama_moe_cache::impl {
                 g.n_slots = 0;
                 continue;
             }
+            g.lru.swap_gain = swap_gain;
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
@@ -2503,7 +2585,7 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, has_cpu ? n_zero : 0, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -2705,6 +2787,7 @@ struct llama_moe_cache::impl {
         }), gs.layers.end());
         // nothing is cached yet, else an eviction in the source could write the slot map of a moved layer (see plan)
         GGML_ASSERT(gs.lru.n_filled == 0 && !gs.dev.dev_newer);
+        gb.lru.swap_gain = swap_gain;
         gb.lru.init(layers.size(), n_expert, gb.n_slots);
 
         const int32_t ib = (int32_t) groups.size();
