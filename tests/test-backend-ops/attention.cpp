@@ -2042,6 +2042,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {32, 1}, 65536, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true,   512));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 2},  4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  256));
 
+    // Sparse mask over a quantized cache in the cache layout, where only the visible rows are converted to f16.
+    for (int64_t gqa : {2, 6, 8, 12}) {
+        for (int64_t nq : {1, 2, 5}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {gqa, 1}, 32768, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 2051));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 1}, 16384, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 515));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 2}, 16384, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 2051));
+
     // GCN sparse attention with independent masks for multiple query tokens.
     for (int64_t nq : {2, 4, 8, 9, 16}) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 16384, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
@@ -2339,6 +2348,15 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 2048));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 0));
+    }
+
+    // qwen4exp QSA decode and MTP verify over the masked cache, in the cache layout. Compare GGML_FA_TILE_SPARSE=0 and 1 on GCN.
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (int64_t kv : {8448, 16384, 65536, 131072}) {
+            for (int64_t nq : {1, 4}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nq, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}, false, false, 2051));
+            }
+        }
     }
 
     // qwen4exp QSA flash attention over K/V row lists. A token's list holds 512 pools of 4 cells and a 3-cell tail,
