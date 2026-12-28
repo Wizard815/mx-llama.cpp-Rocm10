@@ -14,6 +14,20 @@ With the CUDA backend and host experts that are loaded into pinned memory (`-lm 
 
 The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU computes a share `F` of the misses while the device computes the hits and uploads the other misses into the cache. This is faster when the CPU reads the host experts faster than the device can upload them, for example with fast RAM, a PCIe 4 link or experts that are not in pinned memory. The host experts are pinned with `-lm none`, `-lm mlock` and `-lm dio`, unless `--no-host`. With the default `-lm auto` they are mmap'd, and with CUDA on Windows the cache pins the experts it caches in place, without a second copy, up to half of the RAM minus 4 GiB (divided among the GPUs in use). `-lm mmap`, `--no-host` or `GGML_CUDA_REGISTER_HOST=0` keeps them pageable. The device uploads pinned experts at the full speed of the link, so the CPU share often does not help then. Until the cache is full every miss is uploaded, so the cache fills as fast as without the CPU share. The best share depends on the machine, the model and the cache size.
 
+### Swap rule instead of a fixed share
+
+With `LLAMA_MOE_CACHE_SWAP_GAIN=F` and a `--moe-cache-cpu-share` above 0, the CPU share is not a fixed share. Once the cache is full, a miss replaces the coldest cached expert only if it was used more than `F` times more than that expert, both counted with a half-life of 32 tokens. The CPU computes all the other misses. The rule is the one of [Strata](https://github.com/Niko1221/Strata) (`--adapt-min-gain`, default 1.5). A lower `F` uploads more. The lookup then always runs on the host, as it does with HIP. The output does not change.
+
+Share of the expert uses, replayed from the routing of 4 prompts with OLMoE-1B-7B (Q4_K_M) and a cache for 60% of the experts. These are counts, not speeds:
+
+| | hits | uploaded | on the CPU |
+|---|---|---|---|
+| share 0.8 | 86.2% | 2.8% | 11.0% |
+| share 0.95 | 82.4% | 0.9% | 16.7% |
+| gain 0.5 | 86.7% | 2.5% | 10.8% |
+| gain 1.5 | 86.3% | 1.5% | 12.2% |
+| gain 3 | 85.5% | 1.0% | 13.5% |
+
 ## Models larger than the RAM
 
 When the model does not fit in RAM, the experts that are not in the page cache are read from the disk when they are uploaded. Through mmap, these reads are page faults: the upload takes them one at a time, far below the speed of the disk, and faults from more threads wait on the page cache lock of the model file.
