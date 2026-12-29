@@ -325,11 +325,11 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 #endif // !defined(GGML_USE_MUSA)
 }
 
-// Off by default until it has an MI50 A/B on this fork.
+// On by default: Qwen4 on an MI50 went from 36 to 52 t/s at 64K context and from 26 to 46 t/s at 128K (2026-12-29).
 static bool ggml_cuda_fa_tile_sparse_enabled() {
     static const bool enabled = [] {
         const char * env = getenv("GGML_FA_TILE_SPARSE");
-        return env != nullptr && atoi(env) != 0;
+        return env == nullptr || atoi(env) != 0;
     }();
     return enabled;
 }
