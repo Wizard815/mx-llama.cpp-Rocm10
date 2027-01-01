@@ -14,6 +14,12 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#if defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
@@ -80,7 +86,9 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+               const char * mmap_dir,
+    const layer_filter_cb & filter_mmap) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -166,6 +174,11 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // keep the K/V of the sparse attention layers in a file in mmap_dir, mapped to host memory
+    // a no-alloc load picks the same layers, so --fit sees them in host memory and reserves the same graphs
+    const char * file_dir = (other || mmap_dir == nullptr || mmap_dir[0] == '\0') ? nullptr : mmap_dir;
+    ggml_context_ptr ctx_file;
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -230,8 +243,11 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        // turbo KV types have no CPU SET_ROWS (and turbo2/3/4 no CPU vec_dot): fail early if a layer is on CPU.
-        if (ggml_backend_buft_is_host(buft)) {
+        const bool in_file = file_dir != nullptr && !is_indexer && name_tag[0] == '\0' &&
+                             (filter_mmap == nullptr || filter_mmap(il));
+
+        // turbo KV types have no CPU SET_ROWS (and turbo2/3/4 no CPU vec_dot): fail early if a layer is on CPU or in a mapped file.
+        if (in_file || ggml_backend_buft_is_host(buft)) {
             const bool layer_has_turbo = (type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0 || type_k == GGML_TYPE_TURBO5_0 || type_k == GGML_TYPE_TURBO6_0 ||
                                           type_v == GGML_TYPE_TURBO2_0 || type_v == GGML_TYPE_TURBO3_0 || type_v == GGML_TYPE_TURBO4_0 || type_v == GGML_TYPE_TURBO5_0 || type_v == GGML_TYPE_TURBO6_0);
             if (layer_has_turbo) {
@@ -242,7 +258,21 @@ llama_kv_cache::llama_kv_cache(
             }
         }
 
-        ggml_context * ctx = ctx_for_buft(buft);
+        ggml_context * ctx = nullptr;
+        if (in_file) {
+            if (!ctx_file) {
+                ggml_init_params params = {
+                    /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                    /*.mem_buffer =*/ NULL,
+                    /*.no_alloc   =*/ true,
+                };
+                ctx_file.reset(ggml_init(params));
+            }
+            ctx = ctx_file.get();
+            kv_file_layers.insert(il);
+        } else {
+            ctx = ctx_for_buft(buft);
+        }
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
@@ -353,6 +383,11 @@ llama_kv_cache::llama_kv_cache(
                 continue;
             }
 
+            // the K/V of the owner is in host memory, the graph gathers its rows there
+            if (kv_file_layers.count(owner.il) > 0) {
+                continue;
+            }
+
             int32_t ir = -1;
             for (size_t i = 0; i < replicas.size(); ++i) {
                 if (replicas[i].il == owner.il && replicas[i].dev == dev) {
@@ -386,6 +421,70 @@ llama_kv_cache::llama_kv_cache(
 
             map_replica_ids[il] = ir;
         }
+    }
+
+    if (ctx_file && no_alloc) {
+        // no file: an empty buffer of the file's type, so the breakdown counts host memory and the graphs gather as in a real load
+        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(nullptr, 0);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            t->buffer = buf;
+        }
+        ctxs_bufs.bufs.emplace_back(std::move(ctx_file), ggml_backend_buffer_ptr(buf));
+    } else if (ctx_file) {
+#if !defined(__linux__) && !defined(__APPLE__)
+        throw std::runtime_error("kv_offload_dir is only supported on Linux and macOS");
+#else
+        const size_t page = 4096;
+
+        size_t size = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            if (t->view_src == nullptr) {
+                size += GGML_PAD(ggml_nbytes(t), page);
+            }
+        }
+
+        std::string path = std::string(file_dir) + "/llama-kv-XXXXXX";
+        kv_file = std::make_unique<kv_file_map>();
+        kv_file->fd = mkstemp(path.data());
+        if (kv_file->fd < 0) {
+            throw std::runtime_error("kv_offload_dir: cannot create " + path);
+        }
+        unlink(path.c_str());
+
+        // sparse file: reads as zeros, uses no disk space until written
+        if (ftruncate(kv_file->fd, size) != 0) {
+            throw std::runtime_error("kv_offload_dir: ftruncate failed");
+        }
+        kv_file->addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, kv_file->fd, 0);
+        if (kv_file->addr == MAP_FAILED) {
+            kv_file->addr = nullptr;
+            throw std::runtime_error("kv_offload_dir: mmap failed");
+        }
+        kv_file->size = size;
+
+        // decode reads few rows per layer: no readahead
+        madvise(kv_file->addr, size, MADV_RANDOM);
+
+        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(kv_file->addr, size);
+
+        size_t offs = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            if (t->view_src == nullptr) {
+                ggml_backend_tensor_alloc(buf, t, (char *) kv_file->addr + offs);
+                offs += GGML_PAD(ggml_nbytes(t), page);
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            if (t->view_src != nullptr) {
+                ggml_backend_view_init(t);
+            }
+        }
+
+        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB (%zu layers, file-backed in %s)\n", __func__,
+                "mmap", size/1024.0/1024.0, kv_file_layers.size(), file_dir);
+
+        ctxs_bufs.bufs.emplace_back(std::move(ctx_file), ggml_backend_buffer_ptr(buf));
+#endif
     }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
@@ -513,7 +612,9 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            // the rotation runs with q/k/v on the device, not with a file-backed cache
+            const auto buft = layer_in_file(layer.il) ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il))
+                                                      : ggml_backend_buffer_get_type(cache->buffer);
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
@@ -555,6 +656,14 @@ void llama_kv_cache::clear(bool data) {
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
+#if defined(__linux__) || defined(__APPLE__)
+            if (kv_file && ggml_backend_buffer_get_base(buf.get()) == kv_file->addr) {
+                // drop the pages: the file reads as zeros again and stays sparse, the mapping stays valid
+                const bool ok = ftruncate(kv_file->fd, 0) == 0 && ftruncate(kv_file->fd, kv_file->size) == 0;
+                GGML_ASSERT(ok && "kv_offload_dir: ftruncate failed");
+                continue;
+            }
+#endif
             ggml_backend_buffer_clear(buf.get(), 0);
         }
 
@@ -565,6 +674,37 @@ void llama_kv_cache::clear(bool data) {
             ggml_backend_tensor_set(turbo_rotation_inv, TURBO_ROTATION_RT, 0, 128 * 128 * sizeof(float));
         }
     }
+}
+
+uint32_t llama_kv_cache::n_layers_in_file() const {
+    return kv_file_layers.size();
+}
+
+// the file is a CPU_Mapped buffer, which a KV cache uses for nothing else
+static ggml_backend_buffer_type_t kv_file_buft() {
+    static ggml_backend_buffer_type_t buft = [] {
+        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(nullptr, 0);
+        ggml_backend_buffer_type_t res = ggml_backend_buffer_get_type(buf);
+        ggml_backend_buffer_free(buf);
+        return res;
+    }();
+    return buft;
+}
+
+bool llama_kv_cache::tensor_in_file(const ggml_tensor * t) {
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    return base->buffer != nullptr && ggml_backend_buffer_get_type(base->buffer) == kv_file_buft();
+}
+
+llama_kv_cache::kv_file_map::~kv_file_map() {
+#if defined(__linux__) || defined(__APPLE__)
+    if (addr) {
+        munmap(addr, size);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+#endif
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -1234,12 +1374,12 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                     if (!can_use) {
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
-                        // SWA mask
-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        // SWA mask (never recycle masked cells in a full-size SWA cache)
+                        if (!swa_keep_all && llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
                             can_use = true;
                         }
                     }
-                } else if (!can_use && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
+                } else if (!can_use && !swa_keep_all && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
                     const llama_pos pos_cell = cells.pos_get(idx);
                     const auto &    seq_set  = cells.seq_get_all(idx);
 
@@ -2506,6 +2646,10 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
     const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
     const int64_t n_cells       = ggml_nelements(k)/n_embd_k_gqa;
 
+    // the cached K already carries the magnitude factor of its first RoPE, the shift must only rotate it
+    // with ext_factor != 0 ggml multiplies by attn_factor*(1 + 0.1*log(1/freq_scale)), so cancel that part
+    const float attn_factor = rp.ext_factor != 0.0f ? 1.0f/(1.0f + 0.1f*logf(1.0f/rp.freq_scale)) : 1.0f;
+
     if (!ggml_is_quantized(k->type) && !ggml_needs_scale(k->type) && !rot && !rp.k_norm) {
         // we rotate only the n_rot dimensions
         ggml_tensor * k_rope =
@@ -2517,7 +2661,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
 
         return ggml_rope_ext_inplace(ctx, k_rope,
                 shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
-                rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+                rp.ext_factor, attn_factor, rp.beta_fast, rp.beta_slow);
     }
 
     // convert to f32 -> RoPE -> convert back, on whole rows as a head is not always a multiple of the block size
@@ -2535,7 +2679,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
 
     tmp = ggml_rope_ext(ctx, tmp,
             shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
-            rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+            rp.ext_factor, attn_factor, rp.beta_fast, rp.beta_slow);
     if (rp.n_offs > 0) {
         tmp = ggml_rope_set_offset(tmp, rp.n_offs);
     }
@@ -2648,8 +2792,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             add_cell = add_cell && !cells.is_empty(i);
             add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
 
-            // check the cell is not SWA-masked
-            if (add_cell && seq_id != -1) {
+            // check the cell is not SWA-masked (a full-size SWA cache writes every cell)
+            if (add_cell && seq_id != -1 && !swa_keep_all) {
                 const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
 
                 add_cell = !is_masked;

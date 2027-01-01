@@ -273,6 +273,7 @@ void ggml_cuda_mul_mat_q(
 
     int J_best        = 0;
     int nthreads_best = 0;
+    int nstages_best  = 0;
     {
         int64_t ncols_opt = ne11;
         if (ids) {
@@ -287,8 +288,31 @@ void ggml_cuda_mul_mat_q(
             }
         }
 
-        J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best,
-            ne01, ne12*ne13, nsm, ids != nullptr);
+        // MoE: try a 2-stage config first, with tiles wider than the mean tokens per expert.
+        auto get_config_pipe = [&](const int J) {
+            const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, J, fallback, cc, prec_src1, 2);
+            return config.type != GGML_TYPE_COUNT && (size_t) ggml_cuda_mmq_kq_pipe_nbytes_shared(config) <= smpbo;
+        };
+        if (ids && !fallback && ne13 == 1 && ncols_opt >= GGML_CUDA_MMQ_KQ_PIPE_J_MIN && ncols_opt <= 128 &&
+                get_config_pipe(GGML_PAD(ncols_opt, 8))) {
+            for (int J = GGML_PAD(std::min<int64_t>(128, std::max(ncols_opt + 16, 3*ncols_opt/2)), 8); J >= 8; J -= 8) {
+                if (!get_config_pipe(J)) {
+                    continue;
+                }
+                const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, J, fallback, cc, prec_src1, 2);
+                if (ggml_cuda_mmq_moe_pipe_ok(config, fusion_device.gate != nullptr, src0->data, fusion_device.gate,
+                        ne01, ne00, ne12*ids->ne[0], ne02, ggml_cuda_info().devices[id].nsm)) {
+                    J_best        = J;
+                    nthreads_best = config.nthreads;
+                    nstages_best  = config.nstages;
+                }
+                break;
+            }
+        }
+        if (nstages_best == 0) {
+            J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best,
+                ne01, ne12*ne13, nsm, ids != nullptr);
+        }
     }
     GGML_ASSERT(J_best > 0);
 
@@ -319,7 +343,7 @@ void ggml_cuda_mul_mat_q(
             const int64_t qs12 = src1->nb[2] / ts_src1;
             const int64_t qs13 = src1->nb[3] / ts_src1;
             if (!use_native_fp4 && ctx.mmq_workspace_cols_cap == 0) {
-                const int variant = 1 + (int) mmq_get_q8_1_ds_layout(src0->type, cc);
+                const int variant = 1 + (int) mmq_get_q8_1_ds_layout(src0->type);
                 src1_q8_1_ptr = ggml_cuda_q8_1_cache_acquire(ctx, src1, variant, ne10_padded,
                                                              qs11, qs12, qs13, workspace_nbytes(ne11),
                                                              src1_q8_1_hit, &cache_pressure);
@@ -527,7 +551,7 @@ void ggml_cuda_mul_mat_q(
             ne00, ne01, iter_rows, s01, iter_rows, s1,
             ne02,    1, s02, workspace_s12, s2,
             ne03, ne13, s03, workspace_s13, s3,
-            ntj_chunk, J_best, fusion_device};
+            ntj_chunk, J_best, fusion_device, nstages_best};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
     }
 }
@@ -590,6 +614,32 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         }
     }
 
+    // sm_80: MMQ saturates earlier than cuBLAS.
+    if (cc == GGML_CUDA_CC_AMPERE && n_experts == 0) {
+        switch (type) {
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_TQ1_0:
+                return ne11 < 192;
+            case GGML_TYPE_Q1_0:
+                return ne11 < 512;
+            case GGML_TYPE_Q2_0:
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_IQ1_S:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_TQ2_0:
+                return ne11 < 384;
+            default:
+                return ne11 < 256;
+        }
+    }
+
     if (turing_mma_available(cc)) {
         return true;
     }
@@ -621,7 +671,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1) {
             return true;
         }
-        if (ne11 <= 256 && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ2_XS)) {
+        if (ne11 <= 256 && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S)) {
             return true;
         }
         return false;

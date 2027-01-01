@@ -327,6 +327,17 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
 // scripts/gfx906-fattn-tile-sweep.sh tries configs without editing this file.
 // Each override is "nthreads, occupancy, nbatch_fa, nbatch_K" for one (DKQ, DV, ncols).
 #include "fattn-tile-gcn-tune.h"
+
+// Sum the values of a batch before adding them to the FP16 VKQ accumulators, which keeps small values at long context.
+// It needs more registers. Off on gfx906 until it is measured there: some 128 wide kernels go from 3 to 2 waves per SIMD.
+#ifndef GGML_CUDA_FA_VKQ_BATCH
+#ifdef __gfx906__
+#define GGML_CUDA_FA_VKQ_BATCH 0
+#else
+#define GGML_CUDA_FA_VKQ_BATCH 1
+#endif // __gfx906__
+#endif // GGML_CUDA_FA_VKQ_BATCH
+
 // Opt-in: -DGGML_FATTN_TILE_GCN_UPSTREAM_30344 adds the two rows of upstream PR #30344 that the gfx906 default does not
 // already have ((256, 256, 32) = 256, 2, 64, 64 is the same in both). Unmeasured on MI50, off by default.
 #ifdef GGML_FATTN_TILE_GCN_UPSTREAM_30344
@@ -735,7 +746,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     float KQ_max_new[cpw];
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
-        KQ_max_new[jc0] = KQ_max[jc0];
+        // the values of a KQ column are spread across all threads of a warp
+        KQ_max_new[jc0] = fattn_limit_KQ_sum(KQ_max[jc0], warp_size*KQ_sum[jc0]);
     }
 
     float KQ_acc[nbatch_fa/(np*warp_size) * cpw] = {0.0f}; // Accumulators for KQ matrix multiplication.
@@ -841,6 +853,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         KQ_max_new[0] = KQ_max_new_shared[(threadIdx.y & ~(np-1)) + threadIdx.x % np];
         KQ_max_new[0] = warp_reduce_max<np>(KQ_max_new[0]);
     }
+    (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 
     // Calculate KQ softmax, write to shared KQ buffer, re-scale VKQ accumulators:
 #pragma unroll
@@ -892,6 +905,11 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                 tmp[i0/(np*warp_size)]);
         }
     }
+
+#if defined(FAST_FP16_AVAILABLE) && GGML_CUDA_FA_VKQ_BATCH
+    // Adding single values to VKQ loses the ones that are too small relative to the total sum, so sum up the batch first.
+    __align__(16) half2 VKQ_batch[cpw * ((DVp/2)/warp_size)] = {{0.0f, 0.0f}};
+#endif // defined(FAST_FP16_AVAILABLE) && GGML_CUDA_FA_VKQ_BATCH
 
     // VKQ = V @ KQ matrix multiplication:
 #pragma unroll
@@ -948,7 +966,11 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
 #pragma unroll
                 for (int jc_VKQ_0 = 0; jc_VKQ_0 < cpw; ++jc_VKQ_0) {
+#if GGML_CUDA_FA_VKQ_BATCH
+                    VKQ_batch[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += V_k[i0/warp_size]*KQ_k[jc_VKQ_0];
+#else
                     VKQ[jc_VKQ_0*((DVp/2)/warp_size) + i0/warp_size] += V_k[i0/warp_size]*KQ_k[jc_VKQ_0];
+#endif // GGML_CUDA_FA_VKQ_BATCH
                 }
             }
         }
@@ -986,6 +1008,13 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             __syncthreads();
         }
     }
+
+#if defined(FAST_FP16_AVAILABLE) && GGML_CUDA_FA_VKQ_BATCH
+#pragma unroll
+    for (int i = 0; i < cpw * ((DVp/2)/warp_size); ++i) {
+        VKQ[i] += VKQ_batch[i];
+    }
+#endif // defined(FAST_FP16_AVAILABLE) && GGML_CUDA_FA_VKQ_BATCH
 }
 
 // use_sparse: KV_max_ptr holds one list of K/V rows per (mask sequence, query), ne11 entries each, then the length of each list

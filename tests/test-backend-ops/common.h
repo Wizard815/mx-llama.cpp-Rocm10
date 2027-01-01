@@ -4,6 +4,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "../backend-feature.h"
 
 #include <array>
 #include <cstddef>

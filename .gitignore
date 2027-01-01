@@ -92,6 +92,7 @@
 !/examples/*/*/*.kts
 !/examples/sycl/*.bat
 !/examples/sycl/*.sh
+!/tools/tuning/data/*.log
 
 # Python
 
@@ -152,6 +153,8 @@ a.out.*
 # AGENTS
 
 AGENTS.local.md
+/.agents/
+/.dsh/
 .pi/SYSTEM.md
 
 # Local deployment values: host paths and secrets. Copy the .env.example next
