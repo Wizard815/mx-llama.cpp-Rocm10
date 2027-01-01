@@ -69,6 +69,11 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
     cb(conv_states, "conv_states_reshaped", il);
 
+    // a BF16 input reads a BF16 copy of the F32 conv state
+    if (conv_states->type != qkv_mixed->type) {
+        conv_states = ggml_cast(ctx0, conv_states, qkv_mixed->type);
+    }
+
     // Materialize the transpose before the concat. Concatenating a transposed
     // view takes the generic non-contiguous concat kernel, whose reads of this
     // operand stride by a full row (conv_channels elements) per thread, so
@@ -206,7 +211,12 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
 
     // [channels, n_conv + n_seq_tokens]: the window after the kept pending tokens, then the new tokens
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
-    ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);
+    ggml_tensor * win = ggml_get_rows(ctx0, hist, win_cols);
+    if (win->type != x->type) {
+        // a BF16 input reads a BF16 copy of the F32 window
+        win = ggml_cast(ctx0, win, x->type);
+    }
+    ggml_tensor * cols = ggml_concat(ctx0, win, x, 1);
 
     ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
     cb(conv_input, "conv_input", il);
@@ -360,8 +370,12 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const int64_t D = S_v * S_v * H_v;
     const int64_t K = cparams.n_rs_seq + 1;
 
-    // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
-    ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
+    // the op can run several steps per token (NemoChonk), a rollback needs the state after the last step of each token
+    const int64_t n_steps = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
+    GGML_ASSERT(n_seq_tokens % n_steps == 0);
+
+    // state s is 4D [S_v, S_v, H_v, n_seqs]; the op writes one snapshot slot per step into the output, newest first
+    ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, (K - 1)*n_steps + 1);
     const int64_t attn_score_elems    = S_v * H_v * n_seq_tokens * n_seqs;
     const int64_t state_size_per_snap = S_v * S_v * H_v * n_seqs;
 
@@ -375,14 +389,14 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
 
-    // op writes the last min(n_seq_tokens, K) snapshots; trailing slots are left unwritten
-    const int64_t n_written = std::min<int64_t>(n_seq_tokens, K);
+    // snapshots of the last min(tokens, K) tokens; trailing slots are left unwritten
+    const int64_t n_written = std::min<int64_t>(n_seq_tokens/n_steps, K);
 
     // Produced snapshot rows are ordered j + n_seqs*s.
     ggml_tensor * src = ggml_view_3d(ctx0, gdn_out,
         D, n_seqs, n_written,
         ggml_row_size(gdn_out->type, D),
-        ggml_row_size(gdn_out->type, state_size_per_snap),
+        ggml_row_size(gdn_out->type, state_size_per_snap*n_steps),
         ggml_row_size(gdn_out->type, attn_score_elems));
 
     if (inp->s_write != nullptr) {

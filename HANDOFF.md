@@ -40,14 +40,23 @@ No ROCm on the machine? Compile check only: Ubuntu 26.04 has ROCm 7.1 packages (
 3. **A/B the sparse flash attention port** (`GGML_FA_TILE_SPARSE=1`, off by default). It is ported from `centlakestefan/llama.cpp-mi50` commit `cc73f80b8` plus upstream's sparse tile FA. It compiles for gfx906 but has never run on a card. Commands are in `GFX906-ROCM10.md` under "Checking the sparse tile FA". The source's author reports Qwen4-35B-A3B with q8 KV on one MI50 going from 37 to 60 t/s at 64K and 24 to 53 t/s at 128K. If it wins here, make it the default. Alternative for dense models: `MuFengMuXue/llama.cpp-vega20` commit `e36f78a72`.
 4. **2-bit repack** from `FirephoenixX02/llama.cpp-MI50`, branch `gfx906/mi50-optimization`, `9f3a607b8` and follow-ups. The author reports 31.8 to 46-52 t/s on Ternary-Bonsai-2.5-27B Q2_0.
 5. **Bonsai without the sidecar.** Do not start by fixing `mx-llamacpp-bonsai-wip`. master now has Prism's Hadamard loading and the PTQ1_0 type from upstream. First run the Q2_0 Bonsai files on current master with `-sm layer -fa on`. If the output is coherent, only PQ2_0 and the PTQ1_0 GPU kernels are left to port from PrismML-Eng/llama.cpp branch `prism`. The WIP branch still has conflict markers in 7 files and deletes unrelated code (about 1,400 lines under `ggml-hexagon` and `DialogManageModels.svelte`), so never merge it as it is.
-6. **Next upstream sync.** Expect about 7 conflict files. Upstream `ca717f305` matters for `-sm tensor`.
+6. **Check the 2026-12-31 upstream sync on the MI50s** (328 commits, to `6ea86e841`). It builds on the CPU and for gfx906, and has not run on a card. See "Checking an upstream sync" below.
 7. `test_systemone_shared_prompt` fails on master (child slots wait more than one batch for the parent) and needs its own fix.
+
+## Checking an upstream sync
+
+Compare with the build that runs now. Stop at the first failure.
+
+1. `test-backend-ops test -b ROCm0` with `-o MUL_MAT`, `-o MUL_MAT_ID`, `-o MUL_MAT_REPACK`, `-o FLASH_ATTN_EXT` and `-o GATED_DELTA_NET`, then `test-fusion`.
+2. Greedy output of the daily model with MTP on and off must be the same text (Q8_0 verify is exact only with the fork's warp layout).
+3. `llama-bench -fa 1 -p 512,2048 -n 128 -r 5` on a repacked type (Q8_0 or Q4_K) and on one that goes through `mmq.cu` and `mmvq.cu` (Q4_0, IQ4_XS or Q3_K, or any type with `--no-repack`).
+4. Two cards: one load and a long chat with `-sm layer`, then `-sm tensor`. If `-sm tensor` output is wrong, try `GGML_META_GRAPH_OPTIMIZE=0`.
 
 ## Traps
 
 - Flash attention: keep this fork's `fattn*` files on every sync. Upstream's FA refactor (#32901 and everything after it) is held back on purpose. Porting it needs MI50 benchmarks.
 - `cparams.rs_replay` is forced to `false` to keep the snapshot ring and the gfx906 GDN kernels.
-- The fork keeps its own staged-input scheduler loop, its GCN MMVQ table, and `get_memory_layers_trunk_loaded()` for the Qwen hybrids.
+- The fork keeps its own staged-input scheduler loop, its gfx906 MMVQ table (`mmvq-config-gfx906.cuh`, on top of upstream's `mmvq-config-vega20.cuh`), and `get_memory_layers_trunk_loaded()` for the Qwen hybrids.
 - `GGML_FA_TILE_GFX906` is off and `GGML_FA_KV_PREFETCH` is 32 because the MI50 A/B showed no gain. GQA padding stays on (off was 16-31% slower at long context).
 - Q8_0 warp layout must stay fixed so batched MTP verify is exact.
 - Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, Q5_1 and MXFP4 go through `ggml-cuda/q8_repack/`, not `mmq.cu`. Tuning `mmq.cu` does nothing for them.

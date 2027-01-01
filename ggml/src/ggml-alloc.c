@@ -32,6 +32,7 @@ bool ggml_op_can_inplace(enum ggml_op op) {
         case GGML_OP_SQRT:
         case GGML_OP_LOG:
         case GGML_OP_UNARY:
+        case GGML_OP_GLU:
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
         case GGML_OP_SILU_BACK:
@@ -1154,9 +1155,8 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
 
-            // a buffer was replaced: every cached layout's offsets now refer
-            // to freed memory only if the arena SHRANK, which never happens
-            // (chunk sizes are grow-only), so cached layouts stay valid.
+            // cached layouts hold offsets, so they stay valid in the new buffer
+            // as long as they fit (ggml_gallocr_node_needs_realloc checks that)
         }
     }
 
@@ -1224,6 +1224,11 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
             return false;
         }
         node_size = ggml_backend_buft_get_alloc_size(galloc->bufts[talloc->buffer_id], node);
+        // a failed growth frees a buffer, and the next reserve can make it smaller than this layout needs
+        struct vbuffer * buf = galloc->buffers[talloc->buffer_id];
+        if (buf == NULL || talloc->addr.offset + node_size > ggml_vbuffer_chunk_size(buf, talloc->addr.chunk)) {
+            return false;
+        }
     }
     return talloc->size_max >= node_size;
 }

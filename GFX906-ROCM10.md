@@ -9,7 +9,8 @@ supported target upstream — official support starts at gfx908).
 ## Upstream base
 
 Merged up to mxxm-t/mx-llama.cpp `c4d12e2c0` (Oct 15 2026, includes llama.cpp tag b11553),
-plus these later ggml-org/llama.cpp commits cherry-picked for HIP/GCN:
+then synced with ggml-org/llama.cpp master by merge commits. The last sync is `6ea86e841`
+(2026-12-31, llama.cpp 1.3.0). Earlier, before those merges, these commits were cherry-picked for HIP/GCN:
 
 - `62bacfa01` conv2d: SIMT implicit GEMM on AMD without WMMA (gfx906 has no WMMA/MFMA)
 - `9d1878a43` HIP: `__builtin_amdgcn_perm` for Q1_0 unpacking
@@ -32,7 +33,7 @@ plus these later ggml-org/llama.cpp commits cherry-picked for HIP/GCN:
   rows at small batch sizes, dp4a only; also used by gfx906 under the overrides above). Only matters
   for weights MMQ sees: types the repack buffer does not take (Q4_0, Q4_1, Q5_0, Q2_K, Q3_K, IQ1-3,
   IQ4_XS, ...) and every type under `--no-repack`. `-DGGML_HIP_GCN_MMQ_LEGACY=ON` builds the previous
-  table (`mmq-config-gcn-legacy.cuh`) for A/B. Plus the #30837 static_assert (DP4A tile height must
+  table (`mmq-config-gcn-legacy.cuh`) for A/B, on upstream's current tile layouts. Plus the #30837 static_assert (DP4A tile height must
   be a multiple of the warp size).
 - `-DGGML_FATTN_TILE_GCN_UPSTREAM_30344` (in `CMAKE_HIP_FLAGS`) opts into the two FA tile rows of
   llama.cpp draft PR #30344 the gfx906 default lacks: (256,256,16) and (64,64,32) = 256,2,64,32.
@@ -138,6 +139,8 @@ no rebuild. Defaults are what a plain launch gets.
 | `GGML_CUDA_CPY_VEC=0` | on | same-type strided 2D CPY/CONT (e.g. the attention gate CONT) as uint4/u32 row copies without 64-bit index divisions (rayakame v0.8.0, 805a5ca0) |
 | `GGML_FA_NO_SPLIT=0` | on | FA: no KV split (parallel_blocks = 1) when the query tiles fill 2 waves (4 above 4096 KV rows), mask scan from 256 queries, longest causal tiles first in the tile kernel; GCN only (rayakame v0.8.0, 828de827) |
 | `GGML_CUDA_RMS_NORM_MB=0` | on | RMS norm (and norm x weight) of 1..8 F32 rows with 4096+ columns spread over up to 32 wave64 blocks that meet at a per-stream L2 slot; skipped while concurrent streams run (rayakame v0.8.0, d3487591; the fork port leaves out the q8_1 and residual variants) |
+| `GGML_META_GRAPH_OPTIMIZE=0` | on | `-sm tensor`: no `graph_optimize` of the device backend for the split graph, as before upstream #35367. On, the fusions get the allocation dependencies and q8_1 scratch rows that a single card already had. Not run on two MI50s yet |
+| `GGML_CUDA_CONVERT_SCRATCH=0` | on | upstream: a fused RMS norm also writes the q8_1 rows that the next mat-vec reads. Off = the mat-vec quantizes them itself |
 | `GGML_CUDA_TOPK_MOE_WAVE=0` | on | top-k MoE routing for 512 experts, top-10 (Qwen3.5/Qwen4 MoE) in one wave64 per row on Vega20, no bias or groups (vega fcc5218b..3be5bd77) |
 | `GGML_HIP_GRAPH_REINSTANTIATE=1` | off | re-instantiate HIP graphs instead of `hipGraphExecUpdate`, which leaks ~1 MiB per request on ROCm (issue 10713) |
 
@@ -146,6 +149,7 @@ Build-time A/B options (not on by default until measured on MI50; Docker: `GFX90
 | Build option | Default | Effect |
 |---|---|---|
 | `-DGGML_HIP_FA_VEC_MIN_BLOCKS=2` or `4` | 1 | FA vec kernel occupancy (llama-of-vega measured 4 faster; with ROCm 6.4 clang this fork's q8_0/turbo vec kernels then spill 200-1100 bytes per lane) |
+| `-DGGML_CUDA_FA_VKQ_BATCH=1` (in `CMAKE_HIP_FLAGS`) | off on gfx906 | upstream #36325: the tile FA sums each K/V batch on its own before adding it, which keeps small values at long context. On gfx906 three kernels of the 128-wide tile drop from 3 to 2 waves per SIMD with it. The F16 overflow limit of the same change is always on |
 | `-DGGML_HIP_DPP_REDUCE=0` | on (DPP) | warp sums with DPP/swizzle instead of LDS shuffles; upstream merged PR #32215 with DPP on for HIP (+5% tg on MI100, not bit-identical to the shuffles), so the fork follows it since the 2026-12 upstream merge; `=0` goes back to the shuffles |
 | `-DGGML_RP_Q6K_DENSE_NRL=4` (in `CMAKE_HIP_FLAGS`) | 8 | rows per thread of the dense prefill tile (128+ tokens) of repacked Q6_K. With ROCm 7.1 clang NRL 4 spills 35 VGPRs and NRL 8 none; MI50 16 GB at 150 W, 9B Q6_K, `-ub 512`: +2.7% pp512, +2.6% pp2048 with 8. `=4` is the old tile |
 | `-DGGML_RP_KQ_DENSE_NRL=8`, `-DGGML_RP_KQ_DENSE_MINB=1`, `-DGGML_RP_KQ_DENSE_TN=1` (in `CMAKE_HIP_FLAGS`) | 4, 2, 2 | the same tile for repacked Q4_K/Q5_K (TN and MINB also apply to Q6_K), like the `GGML_RP_Q8_DENSE_*` values of Q8_0 in `q8_repack/repack-gcn-tune.h`. Q4_K/Q5_K do not spill at the defaults with ROCm 7.1 clang, so they stay. `-DGGML_HIP_EXPORT_METRICS=ON` shows the spills, check results with `test-backend-ops -o MUL_MAT_REPACK` |
