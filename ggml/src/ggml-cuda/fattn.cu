@@ -325,11 +325,11 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 #endif // !defined(GGML_USE_MUSA)
 }
 
-// Off by default until it has an MI50 A/B on this fork.
+// On by default: Qwen4 on an MI50 went from 36 to 52 t/s at 64K context and from 26 to 46 t/s at 128K (2026-12-29).
 static bool ggml_cuda_fa_tile_sparse_enabled() {
     static const bool enabled = [] {
         const char * env = getenv("GGML_FA_TILE_SPARSE");
-        return env != nullptr && atoi(env) != 0;
+        return env == nullptr || atoi(env) != 0;
     }();
     return enabled;
 }
@@ -904,6 +904,18 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
+// Smallest GQA ratio from which 1..2 tokens with a quantized K/V cache use the tile kernel on GCN, 0 = never.
+// The tile kernel converts K/V to f16 once and packs up to 8 Q heads of a K/V head into one block, the vec kernel reads
+// the quantized cache once per Q head (centlakestefan/llama.cpp-mi50 8129ce4cc, which starts at 8).
+static int ggml_cuda_fa_tile_qkv_min_gqa() {
+    static const int min_gqa = [] {
+        const char * env = getenv("GGML_FA_TILE_QKV");
+        const int value = env == nullptr ? 0 : atoi(env);
+        return value == 1 ? 8 : std::max(value, 0);
+    }();
+    return min_gqa;
+}
+
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
@@ -1140,7 +1152,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             const bool sparse_rows = gqa_opt_applies && tile_kernel == BEST_FATTN_KERNEL_TILE &&
                 ggml_get_to_fp16_rows_cuda(K->type) && ggml_get_to_fp16_rows_cuda(V->type) &&
                 ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst);
-            if (Q->ne[1] <= 2 && !sparse_rows) {
+            // Without a sparse mask it can still win if enough Q heads share a K/V head. Ratios that the tile kernel would split
+            // into blocks of 1 or 2 heads stay with the vec kernel, 5..7 are padded to 8 (GGML_CUDA_FA_GQA_PAD).
+            const int  min_gqa   = ggml_cuda_fa_tile_qkv_min_gqa();
+            const bool dense_qkv = GGML_CUDA_CC_IS_GCN(cc) && gqa_opt_applies && tile_kernel == BEST_FATTN_KERNEL_TILE &&
+                min_gqa > 0 && gqa_ratio >= min_gqa && (gqa_ratio % 4 == 0 || (gqa_ratio > 4 && gqa_ratio < 8));
+            if (Q->ne[1] <= 2 && !sparse_rows && !dense_qkv) {
                 return BEST_FATTN_KERNEL_VEC;
             }
         }
