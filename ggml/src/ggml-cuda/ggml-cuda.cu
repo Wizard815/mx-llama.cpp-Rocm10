@@ -1400,6 +1400,33 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+#if defined(GGML_USE_HIP)
+// Batched uploads copy from pageable host memory (a saved prompt checkpoint, for example). ROCm pins such a range
+// in place for the copy, and on gfx906 that copy can page-fault ("illegal memory access") when a checkpoint is
+// restored with the model split over two cards. Go through our own pinned buffer instead.
+static bool ggml_cuda_set_tensor_n_staged(struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    constexpr size_t staging_size = 8 * 1024 * 1024;
+    static thread_local void * staging = nullptr;
+    if (staging == nullptr && cudaHostAlloc(&staging, staging_size, cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        staging = nullptr;
+        return false;
+    }
+
+    for (size_t i = 0; i < n_tensors; i++) {
+        for (size_t done = 0; done < sizes[i]; done += staging_size) {
+            const size_t n = std::min(staging_size, sizes[i] - done);
+            memcpy(staging, (const char *) data[i] + done, n);
+            CUDA_CHECK(cudaMemcpyAsync((char *) tensors[i]->data + offsets[i] + done, staging, n,
+                                       cudaMemcpyHostToDevice, cudaStreamPerThread));
+            // the buffer is reused for the next chunk
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
+    }
+    return true;
+}
+#endif
+
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
@@ -1410,6 +1437,12 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
         return;
     }
+
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_set_tensor_n_staged(tensors, data, offsets, sizes, n_tensors)) {
+        return;
+    }
+#endif
 
     for (size_t i = 0; i < n_tensors; i++) {
         if (sizes[i] == 0) {
