@@ -1454,6 +1454,42 @@ static void test_sched_share_buffers_grow_fail() {
     test_alloc_limit = SIZE_MAX;
 }
 
+// a layout from before a failed growth does not fit the smaller buffer that replaced the freed one
+static void test_sched_share_buffers_shrink_after_fail() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    backend.buffer_type.iface.alloc_buffer = dummy_backend_buffer_type_alloc_buffer_limited;
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+    test_alloc_limit = 128;
+
+    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
+    ggml_backend_sched_ptr sched_b = make_child_sched(sched_a.get(), backend_ptr, buft);
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    make_scale_graph(ctx_a, graph_a, 64);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+    const size_t size_a = ggml_backend_sched_get_buffer_size(sched_a.get(), backend_ptr);
+
+    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+    make_scale_graph(ctx_b, graph_b, 256);
+    GGML_ASSERT(!ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
+
+    auto [ctx_b2, graph_b2, ctx_b2_ptr] = make_context();
+    make_scale_graph(ctx_b2, graph_b2, 16);
+    ggml_backend_sched_reset(sched_b.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b2));
+    GGML_ASSERT(ggml_backend_sched_get_buffer_size(sched_b.get(), backend_ptr) < size_a);
+
+    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
+    make_scale_graph(ctx_a2, graph_a2, 64);
+    ggml_backend_sched_reset(sched_a.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
+    GGML_ASSERT(ggml_backend_sched_get_buffer_size(sched_a.get(), backend_ptr) >= size_a);
+
+    test_alloc_limit = SIZE_MAX;
+}
+
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
@@ -1476,6 +1512,7 @@ int main() {
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
+    run("test_sched_share_buffers_shrink_after_fail", test_sched_share_buffers_shrink_after_fail);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
