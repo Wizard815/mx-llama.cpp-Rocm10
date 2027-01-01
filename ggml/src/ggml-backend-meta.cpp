@@ -5713,8 +5713,13 @@ static void ggml_backend_meta_event_wait(ggml_backend_t backend, ggml_backend_ev
 static void ggml_backend_meta_graph_optimize(
         ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(ggml_backend_is_meta(backend));
+    // GGML_META_GRAPH_OPTIMIZE=0 runs -sm tensor without the graph_optimize of the device backend, as before upstream #35367
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_META_GRAPH_OPTIMIZE");
+        return env == nullptr || atoi(env) != 0;
+    }();
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
-    if (n_backends == 0) {
+    if (!enabled || n_backends == 0) {
         return;
     }
 
