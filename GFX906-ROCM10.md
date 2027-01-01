@@ -120,7 +120,8 @@ no rebuild. Defaults are what a plain launch gets.
 | `LLAMA_MTP_DRAFT_PIPELINE=1` | off | MTP: give the draft context a pipeline ring |
 | `LLAMA_MTP_TENSOR_MIRROR=1` | off | MTP under `-sm tensor`: mirror the output head so the GPU sampler can run |
 | `LLAMA_MTP_DRAFT_VOCAB=K` | off | MTP draft scores only the first K token ids (layer split) |
-| `LLAMA_MOE_CACHE_SWAP_GAIN=F` | off | MoE cache with `--moe-cache-cpu-share` above 0: once full, upload a missing expert only if it is hotter than the coldest cached one by F uses (Strata's rule, its default is 1.5), the CPU computes the other misses. See `docs/moe-cache.md`. Not measured on an MI50 |
+| `LLAMA_MOE_CACHE_SWAP_GAIN=F` | off | MoE cache with `--moe-cache-cpu-share` above 0: once full, upload a missing expert only if it is hotter than the coldest cached one by F uses (Strata's rule, its default is 1.5), the CPU computes the other misses. See `docs/moe-cache.md`. No gain on an MI50 (Qwen3.6 35B, 2026-12-28) |
+| `LLAMA_MOE_CACHE_IN_GRAPH=1` or `2` | off | MoE cache: look up and fill the cache on the GPU for up to 8 tokens, without a round trip to the host per layer. `1` keeps everything on one stream, `2` copies on side streams next to the matmuls. Needs `-lm none`. See `docs/moe-cache.md`. Built for gfx906, not run on an MI50 yet |
 | `LLAMA_MOE_RANDOM_ROUTING=1` | off | benchmark only: random expert choice, for MoE cache tests |
 | `LLAMA_LOAD_BUFFER_MB=N` | 64 | read chunk for `-lm none` loads (was 1 MB); `-lm none` reloads from the page cache after a swap, `dio` always reads the disk |
 | `GGML_CUDA_FA_GQA_PAD=0` | on | tile FA: no padding of GQA groups 3 and 5..7 to 4/8 heads per block (1..8 tokens) |

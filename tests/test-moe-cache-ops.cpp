@@ -358,7 +358,7 @@ static std::vector<uint8_t> random_rows(ggml_type type, int64_t n_per_row, int64
 
 // ggml_internal_cache_fill: rows copied from host memory, then all the rows read by their rows in the result
 // ne: of the destination, dim: dimension of its rows, n_src: rows in host memory
-static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, ggml_type type, std::array<int64_t, 3> ne, int dim, int n_src, int n_fill) {
+static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, ggml_type type, std::array<int64_t, 3> ne, int dim, int n_src, int n_fill, bool op_inline) {
     ggml_context_ptr ctx_ptr = make_context(16);
     ggml_context *   ctx     = ctx_ptr.get();
 
@@ -372,6 +372,7 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
     ggml_tensor * filled = ggml_custom_inplace(ctx, fills, &dst, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
     set_host(filled, nullptr);
     filled->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dim;
+    filled->op_params[GGML_INTERNAL_OP_PARAMS + 3] = op_inline;
 
     // the read takes the rows from the result, so it follows the copy
     ggml_tensor * out = ggml_get_rows(ctx, ggml_reshape_2d(ctx, dst, ggml_nelements(dst)/n, n), ggml_view_1d(ctx, filled, n, 0));
@@ -450,8 +451,9 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
 // ggml_internal_cache_assign, ggml_internal_cache_fill of each bank with its result, ggml_internal_cache_book, then a read of the copied rows
 // n_banks: tensors per expert, n_caches: each with its own state, used in turn
 // share_q: if not 0, the assign leaves this share of the misses to the host, in 1/65536, with n_zero slots for them after the cached ones
+// op_inline: the copies and the book ops run on the stream of the graph
 static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks, int n_caches,
-        uint32_t share_q, int n_zero) {
+        uint32_t share_q, int n_zero, bool op_inline) {
     const bool share    = share_q > 0;
     const int n_planes  = share ? 5 : 4;
     const int n_class   = 8;
@@ -543,6 +545,7 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
             filled = ggml_custom_inplace(ctx, filled, &c.banks[b], 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
             set_host(filled, nullptr);
             filled->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1;
+            filled->op_params[GGML_INTERNAL_OP_PARAMS + 3] = op_inline;
             rd.fills.push_back(filled);
         }
         ggml_build_forward_expand(gf, filled);
@@ -552,6 +555,7 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
         c.lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 0] = rd.il;
         c.lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
         c.lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
+        c.lru_last->op_params[GGML_INTERNAL_OP_PARAMS + 3] = op_inline;
         ggml_build_forward_expand(gf, c.lru_last);
 
         // the rows of the selected experts by their slots in the result of the copies, every other round through a reshape of it
@@ -1053,23 +1057,23 @@ struct test_case {
     std::function<test_result(ggml_backend_t, ggml_backend_dev_t, std::string &)> run;
 };
 
-static test_case fill_case(ggml_type type, std::array<int64_t, 3> ne, int dim, int n_src, int n_fill) {
+static test_case fill_case(ggml_type type, std::array<int64_t, 3> ne, int dim, int n_src, int n_fill, bool op_inline = false) {
     const std::string name = std::string("fill: type=") + ggml_type_name(type) +
         ", ne=[" + std::to_string(ne[0]) + "," + std::to_string(ne[1]) + "," + std::to_string(ne[2]) + "]" +
-        ", dim=" + std::to_string(dim) + ", n_src=" + std::to_string(n_src) + ", n_fill=" + std::to_string(n_fill);
+        ", dim=" + std::to_string(dim) + ", n_src=" + std::to_string(n_src) + ", n_fill=" + std::to_string(n_fill) + (op_inline ? ", inline" : "");
     return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
-        return test_fill(backend, dev, err, type, ne, dim, n_src, n_fill);
+        return test_fill(backend, dev, err, type, ne, dim, n_src, n_fill, op_inline);
     } };
 }
 
-static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0) {
+static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0, bool op_inline = false) {
     const uint32_t share_q = (uint32_t) std::lround(share*65536.0f);
     const std::string name = "cache: n_expert=" + std::to_string(n_expert) + ", n_layer=" + std::to_string(n_layer) +
         ", n_slots=" + std::to_string(n_slots) + ", n_used=" + std::to_string(n_used) + ", n_tokens=" + std::to_string(n_tokens) +
         ", n_banks=" + std::to_string(n_banks) + ", n_caches=" + std::to_string(n_caches) +
-        (share_q > 0 ? ", share=" + std::to_string(share_q) + "/65536, n_zero=" + std::to_string(n_zero) : "");
+        (share_q > 0 ? ", share=" + std::to_string(share_q) + "/65536, n_zero=" + std::to_string(n_zero) : "") + (op_inline ? ", inline" : "");
     return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
-        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero);
+        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero, op_inline);
     } };
 }
 
@@ -1133,6 +1137,13 @@ int main(void) {
         cache_case(300, 1, 16, 8, 2, 1, 1, 0.9f,  2), // fewer slots for the host than experts per token
         cache_case(300, 1, 70, 8, 8, 3, 1, 1.0f,  8),
         cache_case(16,  2, 12, 4, 2, 1, 2, 0.75f, 4),
+
+        // without side streams
+        fill_case(GGML_TYPE_F32,  { 10, 3, 12 }, 2, 20, 8, true),
+        cache_case(64,  3, 24, 8, 1, 3, 1, 0.0f,  0, true),
+        cache_case(300, 1, 70, 8, 8, 3, 1, 0.0f,  0, true),
+        cache_case(64,  2, 24, 8, 1, 3, 2, 0.0f,  0, true),
+        cache_case(64,  3, 24, 8, 1, 3, 1, 0.25f, 8, true),
 
         host_case(64,   8,  true),
         host_case(301,  5,  true),
