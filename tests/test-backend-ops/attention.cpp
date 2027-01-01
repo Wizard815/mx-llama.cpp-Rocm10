@@ -2361,19 +2361,19 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 0));
     }
 
+    // Dense decode over a q8_0 cache in the cache layout. Compare GGML_FA_TILE_QKV=0 and 4 on GCN.
+    for (int64_t gqa : {4, 6, 8, 16}) {
+        for (int64_t kv : {1024, 8192, 32768, 131072}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {gqa, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+        }
+    }
+
     // qwen4exp QSA decode and MTP verify over the masked cache, in the cache layout. Compare GGML_FA_TILE_SPARSE=0 and 1 on GCN.
     for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
         for (int64_t kv : {8448, 16384, 65536, 131072}) {
             for (int64_t nq : {1, 4}) {
                 test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nq, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}, false, false, 2051));
             }
-        }
-    }
-
-    // Dense decode over a q8_0 cache in the cache layout. Compare GGML_FA_TILE_QKV=0 and 4 on GCN.
-    for (int64_t gqa : {4, 6, 8, 16}) {
-        for (int64_t kv : {1024, 8192, 32768, 131072}) {
-            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {gqa, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
         }
     }
 
