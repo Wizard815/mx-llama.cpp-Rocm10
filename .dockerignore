@@ -23,3 +23,17 @@ Dockerfile
 
 # Local source trees and builds for the container's dev mounts (docker-compose.dev.yml)
 container-src/
+
+# Fork (gfx906 sidecar): local secrets must not be copied into images.
+# `COPY . .` in gfx906-rocm10.Dockerfile would otherwise bake the sshd host
+# private keys, the client keys and the .env files into /src of the image.
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+ssh/
+deploy/**/ssh/
+docker-compose.override.yml
+docker-compose.override.yaml

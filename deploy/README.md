@@ -98,3 +98,20 @@ Three things to know before starting it:
   back once `config.d` is populated if you want the same group policy here.
 - Both llama-swap containers share the two MI50s, so run this one as a sandbox —
   under load the two will contend for VRAM with the production container.
+
+## Security notes
+
+- **Images built before 2027-01-01 may hold secrets.** The base image is built
+  with `COPY . .`, and `.dockerignore` did not list `ssh/` or `.env`. If the
+  sidecar had run before a rebuild of the base image, the sshd host private
+  keys, `authorized_keys.d` and `.env` ended up in `/src` of that image and of
+  every image built from it. Do not push or share such an image. If one was
+  pushed, delete `ssh/host-keys/`, restart the sidecar to make new host keys,
+  and use Argos's "forget host key" for that server. Rebuild the base image
+  after pulling this change.
+- **`ggml-rpc-server` has no authentication.** It is in `/app` for multi-PC
+  use. Start it bound to a trusted LAN address or the Docker network, never
+  `-H 0.0.0.0` on a port the compose file publishes, and set `MX_BIND`.
+- **The GUI container (`8643`) has no login.** Set `MX_BIND=127.0.0.1` or a
+  LAN address in `.env` unless every device on the network may unload models
+  and read logs.
