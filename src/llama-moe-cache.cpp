@@ -1191,6 +1191,7 @@ struct llama_moe_cache::impl {
     float    swap_gain = -1.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
+    bool     side_streams = true; // the copies and the bookkeeping of a lookup within the graph run next to the nodes after them
 
     // the CPU share of the lookups within the graph: the device copies the misses that it leaves to the host, the selected experts and
     // the input of the layer to host memory and calls serve() (see ggml_internal_host_call), which computes these misses from the host experts
@@ -1467,8 +1468,14 @@ struct llama_moe_cache::impl {
         // small ubatches look up and fill the cache within the graph (see build_lookup), but not with Hadamard-folded experts,
         // and the trace needs the selected experts on the host
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
-        const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
-        bool in_graph = trace == nullptr && swap_gain < 0.0f && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+        // the ROCm backend only does it with 1 (all on the stream of the graph) or 2 (the copies and the bookkeeping on side streams, as with CUDA)
+        const bool rocm = std::any_of(devices.begin(), devices.end(), [](const device & d) {
+            return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend))), "ROCm") == 0;
+        });
+        const char * env_in_graph  = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
+        const int    mode_in_graph = env_in_graph != nullptr && *env_in_graph != '\0' ? atoi(env_in_graph) : rocm ? 0 : 1;
+        side_streams = !rocm || mode_in_graph >= 2;
+        bool in_graph = trace == nullptr && swap_gain < 0.0f && model.hdmd.rot.empty() && mode_in_graph != 0;
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -2100,6 +2107,7 @@ struct llama_moe_cache::impl {
         res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il;
         res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = g.n_slots;
         res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = moe_cache_lru::n_class;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = side_streams ? 0 : 1;
         return res;
     }
 
@@ -2110,6 +2118,7 @@ struct llama_moe_cache::impl {
         const int64_t addr = (intptr_t) w->data;
         memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
         res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the experts are the rows
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = side_streams ? 0 : 1;
         return res;
     }
 
@@ -3118,7 +3127,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
         // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && g.loras->empty();
+        // one pass if the copies do not run next to the matmuls
+        const bool two_pass = pimpl->side_streams && !layer.biases && g.loras->empty();
 
         llama_moe_cache_lookup res;
         res.il    = il;

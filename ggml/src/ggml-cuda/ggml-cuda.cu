@@ -3543,6 +3543,13 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             }
         }
 
+#if defined(GGML_USE_HIP)
+        // a HIP graph is captured on one stream only
+        if (ggml_cuda_internal_op_uses_streams(node)) {
+            use_cuda_graph = false;
+        }
+#endif // defined(GGML_USE_HIP)
+
         if (!use_cuda_graph) {
             break;
         }

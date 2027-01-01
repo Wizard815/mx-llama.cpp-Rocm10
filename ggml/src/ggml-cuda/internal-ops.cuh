@@ -12,6 +12,9 @@ bool ggml_cuda_internal_op_supported(const ggml_tensor * op);
 // false if the node is not an internal op of this backend
 bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// true if the op runs on a side stream or calls a function of the host
+bool ggml_cuda_internal_op_uses_streams(const ggml_tensor * op);
+
 // internal ops that run on side streams next to the nodes after them, per backend context
 struct ggml_cuda_internal_async {
     cudaStream_t streams[5] = {};
